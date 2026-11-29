@@ -775,7 +775,7 @@ async def buy_sub_menu(cb: types.CallbackQuery):
     
     text = (
         "💎 <b>Магазин подписок</b>\n\n"
-        "Выбери подходящий тариф. Оплата происходит в звёздах (XTR).\n\n"
+        "Выбери подходящий тариф. Оплата происходит в звёздах.\n\n"
         f'{emoji("warn")} <b>Покупая подписку, вы соглашаетесь с правилами:</b> @botinfo'
     )
     await cb.message.answer(text, reply_markup=kb.as_markup(), parse_mode="HTML")
@@ -836,7 +836,7 @@ async def process_successful_payment(message: types.Message):
                     f"💰 <b>Новая покупка!</b>\n"
                     f"👤 Пользователь: @{html.escape(username)} (ID: {user_id})\n"
                     f"📅 Тариф: {days} дней\n"
-                    f"⭐ Сумма: {amount} XTR",
+                    f"⭐ Сумма: {amount} звёзд",
                     parse_mode="HTML",
                     reply_markup=rollback_keyboard(user_id, new_exp),
                 )
@@ -868,7 +868,7 @@ def main_menu(user_id: int, username: str):
         text = (
             f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет! Я бот для проведения ивентов и случайной выдачи людям подарков за активность в чате / группе.\n\n'
             "Здесь ты можешь купить подписку, следить за ивентами, создавать их и управлять. "
-            "Бот может быть недоработан если случится баг или проблема напишите в поддержку ниже:\n"
+            "Бот может быть недоработан если случится баг или проблема напишите в поддержку ниже:\n\n"
             "(Скоро будет бесплатный доступ при набирании пост. спонсоров)"
         )
         return text, kb.as_markup()
@@ -1478,7 +1478,7 @@ async def check_subscription_notifications():
     today = datetime.date.today()
     kb = InlineKeyboardBuilder()
     kb.button(text="Купить подписку", callback_data="buy_sub", icon_custom_emoji_id=config.EMOJI["gem"])
-    kb.button(text="Поддержка", url="https://staticgram.top/blick/", icon_custom_emoji_id="164026562593824888")
+    kb.button(text="Главное меню", callback_data="back_to_main", icon_custom_emoji_id="1846679573179567284")
     kb.adjust(1)
     markup = kb.as_markup()
 

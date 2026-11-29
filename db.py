@@ -30,7 +30,9 @@ def format_expiry(value: datetime.datetime) -> str:
 
 
 def expiry_after_days(days: int) -> str:
-    return format_expiry(datetime.datetime.now() + datetime.timedelta(days=days))
+    # Храним срок в UTC (сервер Actions живёт в UTC), а показываем пользователю МСК.
+    now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    return format_expiry(now_utc + datetime.timedelta(days=days))
 
 
 def parse_expiry(value: str):
@@ -50,7 +52,12 @@ def parse_expiry(value: str):
 
 def display_expiry(value: str) -> str:
     parsed = parse_expiry(value)
-    return parsed.strftime("%d.%m.%Y %H:%M UTC") if parsed else str(value)
+    if not parsed:
+        return str(value)
+    # Старые записи вида «YYYY-MM-DD» уже были московской датой, новые хранятся в UTC.
+    if not (isinstance(value, str) and len(value) == 10):
+        parsed += datetime.timedelta(hours=3)
+    return parsed.strftime("%d.%m.%Y %H:%M МСК")
 
 
 TIME_TYPE = "DOUBLE PRECISION" if USE_PG else "REAL"
