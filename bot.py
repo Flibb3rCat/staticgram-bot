@@ -718,13 +718,13 @@ async def buy_sub_menu(cb: types.CallbackQuery):
         pass
         
     kb = InlineKeyboardBuilder()
-    kb.button(text="7 дней — 3000 ⭐", callback_data="pay:7:3000")
-    kb.button(text="14 дней — 5000 ⭐", callback_data="pay:14:5000")
-    kb.button(text="30 дней — 8500 ⭐", callback_data="pay:30:8500")
-    kb.button(text="60 дней — 15000 ⭐", callback_data="pay:60:15000")
-    kb.button(text="90 дней — 17500 ⭐", callback_data="pay:90:17500")
-    kb.button(text="180 дней — 25000 ⭐", callback_data="pay:180:25000")
-    kb.button(text="Навсегда — 50000 ⭐", callback_data="pay:36500:50000")
+    kb.button(text="7 дней — 1500 ⭐", callback_data="pay:7:1500")
+    kb.button(text="14 дней — 2500 ⭐", callback_data="pay:14:2500")
+    kb.button(text="30 дней — 4250 ⭐", callback_data="pay:30:4250")
+    kb.button(text="60 дней — 7500 ⭐", callback_data="pay:60:7500")
+    kb.button(text="90 дней — 8750 ⭐", callback_data="pay:90:8750")
+    kb.button(text="180 дней — 12500 ⭐", callback_data="pay:180:12500")
+    kb.button(text="Навсегда — 25000 ⭐", callback_data="pay:36500:25000")
     kb.button(text="Назад", callback_data="back_to_main", icon_custom_emoji_id="425584634348836108")
     kb.adjust(2)
     
@@ -807,82 +807,52 @@ async def process_successful_payment(message: types.Message):
 
 
 # --- ОСНОВНЫЕ КОМАНДЫ ---
-@dp.message(F.chat.type == "private", CommandStart())
-async def start_private(message: types.Message):
-    user_id = message.from_user.id
-    username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
-    
+def main_menu(user_id: int, username: str):
+    """Одно меню для /start и кнопки «Назад» — без подписки не показываем создание ивента."""
+    kb = InlineKeyboardBuilder()
+
     if not is_admin(user_id) and not has_active_sub(user_id):
-        kb = InlineKeyboardBuilder()
         kb.button(text="Купить подписку", callback_data="buy_sub", icon_custom_emoji_id=config.EMOJI["gem"])
-        
-        if not ever_had_sub(user_id):
-            kb.button(text="Получить тестовую подписку", callback_data="get_test_sub", icon_custom_emoji_id=config.EMOJI["star"])
-            
         kb.button(text="Поддержка", url="https://staticgram.top/blick/", icon_custom_emoji_id="164026562593824888")
         kb.adjust(1)
-        
         text = (
             f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет! Я бот для проведения ивентов и случайной выдачи людям подарков за активность в чате / группе.\n\n'
             "Здесь ты можешь купить подписку, следить за ивентами, создавать их и управлять. "
             "Бот может быть недоработан если случится баг или проблема напишите в поддержку ниже:\n"
             "(Скоро будет бесплатный доступ при набирании пост. спонсоров)"
         )
-        await message.answer(text, reply_markup=kb.as_markup(), parse_mode="HTML")
-        return
+        return text, kb.as_markup()
 
-    kb = InlineKeyboardBuilder()
     kb.button(text="Создать ивент", callback_data="create_event", icon_custom_emoji_id="2771729411409068802")
     kb.button(text="Моя подписка", callback_data="my_sub", icon_custom_emoji_id="5870555357285996974")
     kb.button(text="Поддержка", url="https://staticgram.top/blick/", icon_custom_emoji_id="164026562593824888")
-    
+
     if is_admin(user_id):
         kb.button(text="Админ-панель", callback_data="admin_panel")
     kb.adjust(1)
-    
+
     if is_owner(user_id):
         text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} у тебя осталось: Бесконечно (Owner)'
     else:
         days, hours = db.get_subscription_time_left(user_id)
         text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} у тебя осталось: {days} дней {hours} часов'
-        
-    await message.answer(text, reply_markup=kb.as_markup(), parse_mode="HTML")
+
+    return text, kb.as_markup()
+
+
+@dp.message(F.chat.type == "private", CommandStart())
+async def start_private(message: types.Message):
+    user_id = message.from_user.id
+    username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
+    text, markup = main_menu(user_id, username)
+    await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "get_test_sub")
 async def get_test_sub_cb(cb: types.CallbackQuery):
-    user_id = cb.from_user.id
-    if has_active_sub(user_id):
-        await cb.answer("У вас уже есть активная подписка!", show_alert=True)
-        return
-    
-    if ever_had_sub(user_id):
-        await cb.answer("Вы уже брали подписку ранее!", show_alert=True)
-        return
-    
-    new_exp = db.expiry_after_days(1)
-    username = cb.from_user.username or cb.from_user.first_name
-    db.set_subscription(user_id, username, new_exp, "Тестовая")
-    
-    await cb.answer("✅ Вам выдана тестовая подписка на 1 день!", show_alert=True)
-    
-    try:
-        await cb.message.delete()
-    except:
-        pass
-        
-    kb = InlineKeyboardBuilder()
-    kb.button(text="Создать ивент", callback_data="create_event", icon_custom_emoji_id="2771729411409068802")
-    kb.button(text="Моя подписка", callback_data="my_sub", icon_custom_emoji_id="5870555357285996974")
-    kb.button(text="Поддержка", url="https://staticgram.top/blick/", icon_custom_emoji_id="164026562593824888")
-    if is_admin(user_id):
-        kb.button(text="Админ-панель", callback_data="admin_panel")
-    kb.adjust(1)
-    
-    days, hours = db.get_subscription_time_left(user_id)
-    text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет @{username} у тебя осталось: {days} дней {hours} часов'
-    
-    await cb.message.answer(text, reply_markup=kb.as_markup(), parse_mode="HTML")
+    # Тестовая подписка убрана из магазина. Оставляем обработчик для старых
+    # сообщений, чтобы кнопка не висела без ответа.
+    await cb.answer("Тестовая подписка больше не выдаётся. Купите подписку в магазине.", show_alert=True)
 
 
 @dp.callback_query(F.data == "my_sub")
@@ -924,24 +894,11 @@ async def back_to_main_cb(cb: types.CallbackQuery, state: FSMContext):
     
     user_id = cb.from_user.id
     username = f"@{cb.from_user.username}" if cb.from_user.username else cb.from_user.first_name
-    
-    # Принудительно показываем главное меню подписчика (без проверки на покупку)
-    kb = InlineKeyboardBuilder()
-    kb.button(text="Создать ивент", callback_data="create_event", icon_custom_emoji_id="2771729411409068802")
-    kb.button(text="Моя подписка", callback_data="my_sub", icon_custom_emoji_id="5870555357285996974")
-    kb.button(text="Поддержка", url="https://staticgram.top/blick/", icon_custom_emoji_id="164026562593824888")
-    
-    if is_admin(user_id):
-        kb.button(text="Админ-панель", callback_data="admin_panel")
-    kb.adjust(1)
-    
-    if is_owner(user_id):
-        text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} у тебя осталось: Бесконечно (Owner)'
-    else:
-        days, hours = db.get_subscription_time_left(user_id)
-        text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} у тебя осталось: {days} дней {hours} часов'
-        
-    await cb.message.answer(text, reply_markup=kb.as_markup(), parse_mode="HTML")
+
+    # Возвращаемся в то же меню, что и при /start: без подписки — магазин,
+    # с подпиской — создание ивентов. Раньше здесь всегда было меню подписчика.
+    text, markup = main_menu(user_id, username)
+    await cb.message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "create_event")
