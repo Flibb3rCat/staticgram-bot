@@ -1611,6 +1611,16 @@ async def main():
     db.init_db()
     health_runner = await start_health_server()
     asyncio.create_task(timer_loop())
+
+    # Ограничение времени работы для GitHub Actions: корректно останавливаем polling.
+    run_seconds = int(os.getenv("BOT_RUN_SECONDS", "0") or 0)
+    if run_seconds > 0:
+        async def stop_after_limit():
+            await asyncio.sleep(run_seconds)
+            log.info(f"Время работы {run_seconds}s истекло, останавливаю polling")
+            await dp.stop_polling()
+        asyncio.create_task(stop_after_limit())
+
     log.info("Бот запущен")
     try:
         await dp.start_polling(bot)
