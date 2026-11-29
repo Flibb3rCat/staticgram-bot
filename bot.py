@@ -103,12 +103,10 @@ def has_active_sub(user_id: int) -> bool:
     sub = db.get_subscription(user_id)
     if not sub:
         return False
-    expires_at = sub[2]
-    try:
-        exp_date = datetime.datetime.strptime(expires_at, "%Y-%m-%d").date()
-        return datetime.date.today() <= exp_date
-    except:
+    exp_date = db.parse_expiry(sub[2])
+    if not exp_date:
         return False
+    return datetime.datetime.now() <= exp_date
 
 
 def ever_had_sub(user_id: int) -> bool:
@@ -480,7 +478,7 @@ async def process_sub_days(cb: types.CallbackQuery, state: FSMContext):
         return
     await cb.answer()
 
-    new_exp = (datetime.date.today() + datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+    new_exp = db.expiry_after_days(days)
     db.set_subscription(user_id, username, new_exp, "Premium")
 
     log_id = db.get_setting("log_chat_id")
@@ -697,7 +695,7 @@ async def admin_free_all_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id): return
     await cb.answer()
     subs = db.get_all_subscriptions()
-    new_exp = (datetime.date.today() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    new_exp = db.expiry_after_days(1)
     count = 0
     for uid, uname, exp, status in subs:
         if not has_active_sub(uid):
@@ -774,7 +772,7 @@ async def process_successful_payment(message: types.Message):
         user_id = message.from_user.id
         username = message.from_user.username or message.from_user.first_name
         
-        new_exp = (datetime.date.today() + datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+        new_exp = db.expiry_after_days(days)
         db.set_subscription(user_id, username, new_exp, "Premium")
         
         await message.answer(
@@ -862,7 +860,7 @@ async def get_test_sub_cb(cb: types.CallbackQuery):
         await cb.answer("Вы уже брали подписку ранее!", show_alert=True)
         return
     
-    new_exp = (datetime.date.today() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    new_exp = db.expiry_after_days(1)
     username = cb.from_user.username or cb.from_user.first_name
     db.set_subscription(user_id, username, new_exp, "Тестовая")
     
@@ -897,7 +895,7 @@ async def my_sub_cb(cb: types.CallbackQuery):
         return
         
     days, hours = db.get_subscription_time_left(user_id)
-    exp_date = sub[2]
+    exp_date = db.display_expiry(sub[2])
     sub_type = sub[3]
     
     if is_owner(user_id):
@@ -1458,12 +1456,11 @@ async def check_subscription_notifications():
     for user_id, username, expires_at, status in db.get_all_subscriptions():
         if is_owner(user_id):
             continue
-        try:
-            exp_date = datetime.datetime.strptime(expires_at, "%Y-%m-%d").date()
-        except Exception:
+        exp_dt = db.parse_expiry(expires_at)
+        if not exp_dt:
             continue
 
-        days_left = (exp_date - today).days
+        days_left = (exp_dt.date() - today).days
         sent = db.get_subscription_notifications(user_id)
         stage = None
         text = None

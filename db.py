@@ -3,6 +3,7 @@ import os
 import sqlite3
 import json
 import datetime
+import math
 import time
 
 DB_PATH = "bot.db"
@@ -17,6 +18,39 @@ if USE_PG:
             "DATABASE_URL задан, но драйвер psycopg не установлен. "
             "Выполни: pip install 'psycopg[binary]'"
         ) from e
+
+
+# Подписки хранятся с точным временем: "1 день" = 24 часа с момента выдачи.
+# Формат без ':' — чтобы дату можно было передать в callback_data кнопки отката.
+EXP_FORMAT = "%Y-%m-%d-%H%M%S"
+
+
+def format_expiry(value: datetime.datetime) -> str:
+    return value.strftime(EXP_FORMAT)
+
+
+def expiry_after_days(days: int) -> str:
+    return format_expiry(datetime.datetime.now() + datetime.timedelta(days=days))
+
+
+def parse_expiry(value: str):
+    """Читает и новый формат с временем, и старые записи вида 'YYYY-MM-DD'."""
+    if not value:
+        return None
+    try:
+        return datetime.datetime.strptime(value, EXP_FORMAT)
+    except (TypeError, ValueError):
+        pass
+    try:
+        # Старые подписки действовали до конца указанного дня.
+        return datetime.datetime.strptime(value, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+    except (TypeError, ValueError):
+        return None
+
+
+def display_expiry(value: str) -> str:
+    parsed = parse_expiry(value)
+    return parsed.strftime("%d.%m.%Y %H:%M UTC") if parsed else str(value)
 
 
 def _connect():
@@ -442,23 +476,20 @@ def change_subscription_time(user_id: int, delta_days: int, username: str = None
     if not sub:
         if delta_days < 0:
             return None
-        new_exp = today + datetime.timedelta(days=delta_days)
-        set_subscription(user_id, username or str(user_id), new_exp.strftime("%Y-%m-%d"), "Premium")
-        return new_exp.strftime("%Y-%m-%d")
+        new_str = expiry_after_days(delta_days)
+        set_subscription(user_id, username or str(user_id), new_str, "Premium")
+        return new_str
 
-    try:
-        current = datetime.datetime.strptime(sub[2], "%Y-%m-%d").date()
-    except Exception:
-        current = today
-    if current < today:
-        current = today
+    current = parse_expiry(sub[2]) or datetime.datetime.now()
+    if current.date() < today:
+        current = datetime.datetime.combine(today, current.time())
 
     new_exp = current + datetime.timedelta(days=delta_days)
-    if new_exp < today:
+    if new_exp.date() < today:
         remove_subscription(user_id)
         return None
 
-    new_str = new_exp.strftime("%Y-%m-%d")
+    new_str = format_expiry(new_exp)
     conn = _connect()
     c = conn.cursor()
     _exec(c, "UPDATE subscriptions SET expires_at=? WHERE user_id=?", (new_str, user_id))
@@ -473,16 +504,14 @@ def get_subscription_time_left(user_id: int):
     sub = get_subscription(user_id)
     if not sub:
         return 0, 0
-    expires_at = sub[2]
-    try:
-        exp_date = datetime.datetime.strptime(expires_at, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
-        now = datetime.datetime.now()
-        if now > exp_date:
-            return 0, 0
-
-        delta = exp_date - now
-        days = delta.days
-        hours = delta.seconds // 3600
-        return days, hours
-    except:
+    exp_date = parse_expiry(sub[2])
+    if not exp_date:
         return 0, 0
+    now = datetime.datetime.now()
+    if now > exp_date:
+        return 0, 0
+
+    # Округляем вверх до часа: сразу после выдачи "1 день" выглядит как 1 день 0 часов,
+    # а не как 0 дней 23 часа из-за прошедших секунд.
+    hours_total = math.ceil((exp_date - now).total_seconds() / 3600)
+    return divmod(hours_total, 24)
