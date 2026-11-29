@@ -12,15 +12,15 @@
 - Репозиторий: `https://github.com/Flibb3rCat/staticgram-bot` (публичный; секретов в файлах нет).
 - Workflow `.github/workflows/bot.yml`: запуск по `workflow_dispatch`, `concurrency` не допускает параллельных копий.
 - Каждый запуск работает ~270 секунд (`BOT_RUN_SECONDS`), затем корректно останавливает polling.
-- ** Supabase Cron (`pg_cron` + `pg_net`) каждые 5 минут вызывает GitHub API и запускает workflow.** Проверено: задание `staticgram-bot-dispatch` активно, запросы возвращают HTTP 204, ранны зелёные.
+- **Supabase Cron (`pg_cron` + `pg_net` + `http`) каждую минуту проверяет GitHub API и запускает workflow, только если активных раннов нет.** Проверено: задание `staticgram-bot-dispatch` активно (`* * * * *`), dispatch возвращает HTTP 204, ранны зелёные, очереди не накапливаются.
 - Встроенный `on.schedule` в workflow оставлен как запасной, но GitHub не доставлял эти события вовремя — основным считается Supabase Cron.
 - Render не используется: при создании Blueprint он запросил привязку карты/верификацию личности.
 
 ## 1. Как это работает
 
-1. `pg_cron` в Supabase раз в 5 минут выполняет `public.dispatch_bot_workflow()`.
-2. Функция через `pg_net` делает `POST https://api.github.com/repos/Flibb3rCat/staticgram-bot/actions/workflows/434702321/dispatches` с заголовком `Authorization: Bearer <токен GitHub CLI>` и телом `{"ref":"main"}`.
-3. GitHub запускает workflow `StaticGram bot` (событие `workflow_dispatch`).
+1. `pg_cron` в Supabase каждую минуту выполняет `public.dispatch_bot_workflow()`.
+2. Функция через расширение `http` делает `GET .../actions/runs?status=queued&status=in_progress` и, если активных запусков нет, через `pg_net` делает `POST .../actions/workflows/434702321/dispatches` с заголовком `Authorization: Bearer <токен GitHub CLI>` и телом `{"ref":"main"}`.
+3. GitHub запускает workflow `StaticGram bot` (событие `workflow_dispatch`). Проверка активных раннов не даёт образоваться очереди.
 4. Workflow ставит Python 3.13, `pip install -r requirements.txt`, выполняет `python bot.py`.
 5. Бот подключается к PostgreSQL и long-polling к Telegram, через 270 секунд сам останавливается (`dp.stop_polling()`).
 6. `concurrency` ставит новые запуски в очередь, если предыдущий ещё идёт — параллельных копий не бывает.
@@ -82,7 +82,7 @@ copy .env.example .env
 
 ## 5. Проверка после запуска
 
-1. Supabase → SQL Editor: `select jobid, jobname, schedule, active from cron.job where jobname = 'staticgram-bot-dispatch';` → активно, `*/5 * * * *`.
+1. Supabase → SQL Editor: `select jobid, jobname, schedule, active from cron.job where jobname = 'staticgram-bot-dispatch';` → активно, `* * * * *`.
 2. GitHub → Actions → последний run зелёный; в логе `Бот запущен`, `Run polling for bot @besteventbot`, `Polling stopped`, нет ошибок БД.
 3. `/start` отвечает.
 4. Админ-панель открывается.
