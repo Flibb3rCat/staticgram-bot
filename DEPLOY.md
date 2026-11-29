@@ -19,7 +19,7 @@
 ## 1. Как это работает
 
 1. `pg_cron` в Supabase каждую минуту выполняет `public.dispatch_bot_workflow()`.
-2. Функция через расширение `http` делает `GET .../actions/runs?status=queued&status=in_progress` и, если активных запусков нет, через `pg_net` делает `POST .../actions/workflows/434702321/dispatches` с заголовком `Authorization: Bearer <токен GitHub CLI>` и телом `{"ref":"main"}`.
+2. Функция через расширение `http` делает `GET .../actions/runs?status=queued&status=in_progress` и, если активных запусков нет, через `pg_net` делает `POST .../actions/workflows/434702321/dispatches` с заголовком `Authorization: Bearer <токен GitHub CLI>` и телом `{"ref":"main"}`. Важно: `extensions.http_get(url, jsonb)` воспринимает jsonb как параметры запроса, а не как заголовки — поэтому проверка активных раннов использует низкоуровневый `extensions.http()` с массивом `http_header`. Иначе GitHub отдаёт 403 (лимит для анонимного IP) и новые запуски не создаются.
 3. GitHub запускает workflow `StaticGram bot` (событие `workflow_dispatch`). Проверка активных раннов не даёт образоваться очереди.
 4. Workflow ставит Python 3.13, `pip install -r requirements.txt`, выполняет `python bot.py`.
 5. Бот подключается к PostgreSQL и long-polling к Telegram, через 270 секунд сам останавливается (`dp.stop_polling()`).
