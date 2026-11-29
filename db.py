@@ -225,6 +225,20 @@ def init_db():
             username TEXT
         )
     """)
+    run(f"""
+        CREATE TABLE IF NOT EXISTS bot_users (
+            user_id BIGINT PRIMARY KEY,
+            username TEXT,
+            last_seen {TIME_TYPE}
+        )
+    """)
+    # Подтягиваем уже известных пользователей из старых таблиц.
+    for table in ("subscriptions", "admins"):
+        run(
+            f"INSERT INTO bot_users (user_id, username, last_seen) "
+            f"SELECT user_id, username, {time.time()} FROM {table} "
+            "ON CONFLICT(user_id) DO NOTHING"
+        )
     # Миграция: новые поля для типов ивентов и отложенной публикации
     if USE_PG:
         existing = {row[0] for row in run(
@@ -424,6 +438,7 @@ def record_gift_win(chat_id: int, user_id: int):
     _exec(c, "UPDATE events SET notified=? WHERE chat_id=?", (json.dumps(wins), chat_id))
     conn.commit()
     conn.close()
+    return len(wins)
 
 
 def deactivate_event(chat_id: int):
@@ -507,6 +522,30 @@ def mark_subscription_notified(user_id: int, stage: str):
     conn.close()
 
 
+def get_user_access(user_id: int):
+    """Запрос на входе в меню: подписка и админство одним запросом к БД."""
+    conn = _connect()
+    c = conn.cursor()
+    _exec(
+        c,
+        "SELECT (SELECT expires_at FROM subscriptions WHERE user_id=?), "
+        "EXISTS(SELECT 1 FROM admins WHERE user_id=?)",
+        (user_id, user_id),
+    )
+    row = c.fetchone()
+    conn.close()
+    expires_at = row[0] if row else None
+    admin = bool(row[1]) if row else False
+    parsed = parse_expiry(expires_at)
+    active = bool(parsed and datetime.datetime.now() <= parsed)
+    return {
+        "is_admin": admin,
+        "has_sub": active,
+        "ever": expires_at is not None,
+        "expires_at": expires_at,
+    }
+
+
 def get_subscription(user_id: int):
     conn = _connect()
     c = conn.cursor()
@@ -549,6 +588,29 @@ def get_admins():
     conn = _connect()
     c = conn.cursor()
     _exec(c, "SELECT user_id, username FROM admins")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def register_user(user_id: int, username: str = None):
+    """Запоминаем пользователя, чтобы админ мог разослать ему уведомление."""
+    conn = _connect()
+    c = conn.cursor()
+    _exec(
+        c,
+        "INSERT INTO bot_users (user_id, username, last_seen) VALUES (?, ?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, last_seen=excluded.last_seen",
+        (user_id, username, time.time()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_all_bot_users():
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT user_id, username FROM bot_users ORDER BY last_seen DESC")
     rows = c.fetchall()
     conn.close()
     return rows

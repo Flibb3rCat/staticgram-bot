@@ -6,6 +6,7 @@ import time
 import re
 import random
 import html
+import math
 import datetime
 
 try:
@@ -63,6 +64,7 @@ class AdminForm(StatesGroup):
     waiting_change_target = State()
     waiting_change_days = State()
     waiting_admin_target = State()
+    waiting_broadcast = State()
 
 
 def is_owner(user_id: int) -> bool:
@@ -366,6 +368,7 @@ async def admin_cmd(message: types.Message):
     kb.button(text="Изменить время подписки", callback_data="admin_changesub")
     kb.button(text="Список пользователей", callback_data="admin_list")
     kb.button(text="Обновить бесплатную всем", callback_data="admin_free_all")
+    kb.button(text="Уведомление всем", callback_data="admin_broadcast")
     if is_owner(message.from_user.id):
         kb.button(text="Добавить админа", callback_data="admin_add_admin", icon_custom_emoji_id=config.EMOJI["admin"])
     kb.button(text="Назад", callback_data="back_to_main", icon_custom_emoji_id="425584634348836108")
@@ -393,6 +396,7 @@ async def admin_panel_cb(cb: types.CallbackQuery, state: FSMContext):
     kb.button(text="Изменить время подписки", callback_data="admin_changesub")
     kb.button(text="Список пользователей", callback_data="admin_list")
     kb.button(text="Обновить бесплатную всем", callback_data="admin_free_all")
+    kb.button(text="Уведомление всем", callback_data="admin_broadcast")
     if is_owner(cb.from_user.id):
         kb.button(text="Добавить админа", callback_data="admin_add_admin", icon_custom_emoji_id=config.EMOJI["admin"])
     kb.button(text="Назад", callback_data="back_to_main", icon_custom_emoji_id="425584634348836108")
@@ -707,11 +711,52 @@ async def admin_free_all_cb(cb: types.CallbackQuery):
     )
 
 
+@dp.callback_query(F.data == "admin_broadcast")
+async def admin_broadcast_cb(cb: types.CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+    await state.set_state(AdminForm.waiting_broadcast)
+    await show_step(
+        cb,
+        "📢 <b>Уведомление всем пользователям</b>\n\n"
+        "Напиши текст — он уйдёт в личку всем, кто запускал бота.",
+        back_keyboard("admin_panel"),
+    )
+
+
+@dp.message(AdminForm.waiting_broadcast, F.text)
+async def admin_broadcast_send(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    text = message.text
+    await state.clear()
+
+    users = db.get_all_bot_users()
+    sent = 0
+    failed = 0
+    for user_id, _ in users:
+        try:
+            await bot.send_message(user_id, text)
+            sent += 1
+        except Exception as e:
+            failed += 1
+            log.warning("broadcast to %s failed: %s", user_id, e)
+
+    await message.answer(
+        f"✅ Уведомление отправлено: <b>{sent}</b>\n❌ Не доставлено: <b>{failed}</b>",
+        parse_mode="HTML", reply_markup=back_keyboard("admin_panel"),
+    )
+
+
 # --- МАГАЗИН ПОДПИСОК ---
 @dp.callback_query(F.data == "buy_sub")
 async def buy_sub_menu(cb: types.CallbackQuery):
     await cb.answer()
-    
+    db.register_user(cb.from_user.id, cb.from_user.username or cb.from_user.first_name)
+
     try:
         await cb.message.delete()
     except:
@@ -774,7 +819,8 @@ async def process_successful_payment(message: types.Message):
         
         new_exp = db.expiry_after_days(days)
         db.set_subscription(user_id, username, new_exp, "Premium")
-        
+        db.register_user(user_id, username)
+
         await message.answer(
             f"✅ <b>Спасибо за покупку!</b>\n"
             f"Ваша подписка активирована до <b>{new_exp}</b>.\n"
@@ -808,11 +854,15 @@ async def process_successful_payment(message: types.Message):
 
 # --- ОСНОВНЫЕ КОМАНДЫ ---
 def main_menu(user_id: int, username: str):
-    """Одно меню для /start и кнопки «Назад» — без подписки не показываем создание ивента."""
+    """Одно меню для /start и «Назад». Всё состояние — одним запросом к БД."""
+    access = db.get_user_access(user_id)
+    admin = is_owner(user_id) or access["is_admin"]
     kb = InlineKeyboardBuilder()
 
-    if not is_admin(user_id) and not has_active_sub(user_id):
+    if not admin and not access["has_sub"]:
         kb.button(text="Купить подписку", callback_data="buy_sub", icon_custom_emoji_id=config.EMOJI["gem"])
+        if not access["ever"]:
+            kb.button(text="Получить тестовую подписку", callback_data="get_test_sub", icon_custom_emoji_id=config.EMOJI["star"])
         kb.button(text="Поддержка", url="https://staticgram.top/blick/", icon_custom_emoji_id="164026562593824888")
         kb.adjust(1)
         text = (
@@ -827,14 +877,16 @@ def main_menu(user_id: int, username: str):
     kb.button(text="Моя подписка", callback_data="my_sub", icon_custom_emoji_id="5870555357285996974")
     kb.button(text="Поддержка", url="https://staticgram.top/blick/", icon_custom_emoji_id="164026562593824888")
 
-    if is_admin(user_id):
+    if admin:
         kb.button(text="Админ-панель", callback_data="admin_panel")
     kb.adjust(1)
 
     if is_owner(user_id):
         text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} у тебя осталось: Бесконечно (Owner)'
     else:
-        days, hours = db.get_subscription_time_left(user_id)
+        parsed = db.parse_expiry(access["expires_at"])
+        hours_total = math.ceil((parsed - datetime.datetime.now()).total_seconds() / 3600) if parsed else 0
+        days, hours = divmod(max(hours_total, 0), 24)
         text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} у тебя осталось: {days} дней {hours} часов'
 
     return text, kb.as_markup()
@@ -844,15 +896,35 @@ def main_menu(user_id: int, username: str):
 async def start_private(message: types.Message):
     user_id = message.from_user.id
     username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
+    db.register_user(user_id, message.from_user.username or message.from_user.first_name)
     text, markup = main_menu(user_id, username)
     await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "get_test_sub")
 async def get_test_sub_cb(cb: types.CallbackQuery):
-    # Тестовая подписка убрана из магазина. Оставляем обработчик для старых
-    # сообщений, чтобы кнопка не висела без ответа.
-    await cb.answer("Тестовая подписка больше не выдаётся. Купите подписку в магазине.", show_alert=True)
+    user_id = cb.from_user.id
+    if has_active_sub(user_id):
+        await cb.answer("У вас уже есть активная подписка!", show_alert=True)
+        return
+
+    if ever_had_sub(user_id):
+        await cb.answer("Вы уже брали подписку ранее!", show_alert=True)
+        return
+
+    username = cb.from_user.username or cb.from_user.first_name
+    new_exp = db.expiry_after_days(1)
+    db.set_subscription(user_id, username, new_exp, "Тестовая")
+    db.register_user(user_id, username)
+
+    await cb.answer("✅ Вам выдана тестовая подписка на 1 день!", show_alert=True)
+    try:
+        await cb.message.delete()
+    except Exception:
+        pass
+
+    text, markup = main_menu(user_id, f"@{username}" if cb.from_user.username else username)
+    await cb.message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "my_sub")
@@ -1320,12 +1392,20 @@ async def on_group_message(message: types.Message):
     name = mention(user)
 
     if event["event_type"] == "gift":
-        # Ивент работает до ручной отмены: шанс проверяется при каждом сообщении.
+        # Ивент работает до ручной отмены: шанс проверяется при КАЖДОМ сообщении.
         # Повторные победы разрешены — розыгрыш не останавливается после выдачи.
-        if random.random() * 100 < float(event["chance"] or 0):
-            db.record_gift_win(message.chat.id, user.id)
+        chance = float(event["chance"] or 0)
+        roll = random.random() * 100
+        won = roll < chance
+        log.info(
+            "Gift roll chat=%s user=%s chance=%s%% roll=%.4f result=%s",
+            message.chat.id, user.id, chance, roll, "WIN" if won else "MISS",
+        )
+        if won:
+            wins = db.record_gift_win(message.chat.id, user.id)
             await message.answer(
-                f'{emoji("gift")} <b>{name}</b> получил(а) подарок за актив в чате!',
+                f'{emoji("gift")} <b>{name}</b> получил(а) подарок за актив в чате! '
+                f'(выдача №{wins})',
                 parse_mode="HTML",
             )
             try:

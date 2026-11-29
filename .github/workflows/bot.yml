@@ -33,6 +33,6 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           STATICGRAM_API_BASE: https://api.staticgram.top
-          BOT_RUN_SECONDS: '285'
+          BOT_RUN_SECONDS: '270'
           PYTHONUNBUFFERED: '1'
         run: python bot.py
