@@ -53,11 +53,84 @@ def display_expiry(value: str) -> str:
     return parsed.strftime("%d.%m.%Y %H:%M UTC") if parsed else str(value)
 
 
+TIME_TYPE = "DOUBLE PRECISION" if USE_PG else "REAL"
+
+# Supabase-пулер открывает соединение ~0.4 с. Если делать это на каждый
+# запрос, весь event loop бота встаёт — кнопки отвечают через 5 секунд.
+# Держим одно соединение и переподключаем только при обрыве.
+_PG_CONN = None
+
+
+def _pg_connection():
+    global _PG_CONN
+    if _PG_CONN is None or _PG_CONN.closed:
+        _PG_CONN = psycopg.connect(
+            DATABASE_URL, prepare_threshold=None, connect_timeout=5,
+            autocommit=True,
+        )
+    elif _PG_CONN.info.transaction_status == psycopg.pq.TransactionStatus.INERROR:
+        _PG_CONN.rollback()
+    return _PG_CONN
+
+
+def _reset_pg_connection():
+    global _PG_CONN
+    if _PG_CONN is not None:
+        try:
+            _PG_CONN.close()
+        except Exception:
+            pass
+    _PG_CONN = None
+
+
+class _SharedCursor:
+    """Курсор с автопереподключением, если пулер закрыл соединение."""
+
+    def __init__(self):
+        self._cur = _pg_connection().cursor()
+
+    def execute(self, sql, params=None):
+        for attempt in range(2):
+            try:
+                if params is None:
+                    return self._cur.execute(sql)
+                return self._cur.execute(sql, params)
+            except psycopg.OperationalError:
+                if attempt:
+                    raise
+                _reset_pg_connection()
+                self._cur = _pg_connection().cursor()
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+
+class _SharedPgConnection:
+    """Обёртка: close() ничего не закрывает, соединение общее для всех вызовов."""
+
+    def cursor(self):
+        return _SharedCursor()
+
+    def commit(self):
+        try:
+            _pg_connection().commit()
+        except psycopg.OperationalError:
+            _reset_pg_connection()
+            _pg_connection().commit()
+
+    def rollback(self):
+        try:
+            _pg_connection().rollback()
+        except psycopg.OperationalError:
+            _reset_pg_connection()
+
+    def close(self):
+        pass
+
+
 def _connect():
     if USE_PG:
-        # Пулеры (Supabase/Neon) не всегда поддерживают prepared statements.
-        # Нам они не нужны — отключаем, чтобы любая строка подключения работала.
-        return psycopg.connect(DATABASE_URL, prepare_threshold=None)
+        return _SharedPgConnection()
     return sqlite3.connect(DB_PATH)
 
 
@@ -106,7 +179,7 @@ def init_db():
             c.execute(sql)
             return c.fetchall() if fetch else None
 
-    run("""
+    run(f"""
         CREATE TABLE IF NOT EXISTS events (
             chat_id      BIGINT PRIMARY KEY,
             active       INTEGER NOT NULL DEFAULT 1,
@@ -114,7 +187,7 @@ def init_db():
             event_text   TEXT,
             leader_id    BIGINT,
             leader_name  TEXT,
-            deadline     REAL,
+            deadline     {TIME_TYPE},
             notified     TEXT DEFAULT '[]'
         )
     """)
@@ -164,10 +237,41 @@ def init_db():
         ("event_type", "TEXT DEFAULT 'bump'"),
         ("chance", "REAL DEFAULT 0"),
         ("creator_id", "BIGINT"),
-        ("publish_at", "REAL"),
+        ("publish_at", TIME_TYPE),
+        ("leader_since", TIME_TYPE),
     ):
         if column not in existing:
             run(f"ALTER TABLE events ADD COLUMN {column} {definition}")
+
+    # REAL(float4) в PostgreSQL хранит время с точностью ~2 минуты — отсюда
+    # «83 минуты» вместо 5. Переводим все временные поля в double precision,
+    # но только один раз: ALTER TABLE берёт блокировку на всю таблицу.
+    if USE_PG:
+        types = {
+            row[0]: row[1]
+            for row in run(
+                "SELECT column_name, data_type FROM information_schema.columns "
+                "WHERE table_name='events'",
+                fetch=True,
+            ) or []
+        }
+        for column in ("deadline", "publish_at", "leader_since"):
+            if types.get(column) != "double precision":
+                run(f"ALTER TABLE events ALTER COLUMN {column} TYPE DOUBLE PRECISION")
+
+    # Один раз перезапускаем отсчёт для активных лидеров, чтобы stale-deadline
+    # от старого ивента не портил новое время. При каждом запуске сбрасывать
+    # нельзя — иначе 5-минутный ивент никогда не завершится между запусками.
+    flag = run("SELECT value FROM settings WHERE key='timer_v2'", fetch=True)
+    if not flag:
+        now = time.time()
+        run(
+            f"UPDATE events SET leader_since={now}, "
+            f"deadline={now} + hold_seconds "
+            "WHERE active=1 AND leader_id IS NOT NULL"
+        )
+        run("INSERT INTO settings (key, value) VALUES ('timer_v2', '1') "
+            "ON CONFLICT(key) DO NOTHING")
     if not USE_PG:
         conn.commit()
         conn.close()
@@ -190,17 +294,35 @@ def set_setting(key, value):
     conn.close()
 
 
-EVENT_COLUMNS = "chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at"
+EVENT_COLUMNS = "chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at, leader_since"
 
 
 def _row_to_dict(row):
     if row is None: return None
-    keys = ["chat_id", "active", "hold_seconds", "event_text", "leader_id", "leader_name", "deadline", "notified", "event_type", "chance", "creator_id", "publish_at"]
+    keys = ["chat_id", "active", "hold_seconds", "event_text", "leader_id", "leader_name", "deadline", "notified", "event_type", "chance", "creator_id", "publish_at", "leader_since"]
     d = dict(zip(keys, row))
     d["notified"] = json.loads(d["notified"] or "[]")
     d["event_type"] = d["event_type"] or "bump"
     d["chance"] = d["chance"] or 0
     return d
+
+
+def effective_deadline(event: dict):
+    """Таймер всегда считается от момента смены лидера + заданная длительность."""
+    if not event:
+        return None
+    since = event.get("leader_since")
+    hold = int(event.get("hold_seconds") or 0)
+    if since and hold > 0:
+        return since + hold
+    return event.get("deadline")
+
+
+def remaining_seconds(event: dict) -> int:
+    deadline = effective_deadline(event)
+    if not deadline:
+        return 0
+    return max(0, int(deadline - time.time()))
 
 
 def get_event(chat_id: int):
@@ -246,14 +368,14 @@ def upsert_event(chat_id: int, hold_seconds: int, event_text: str,
     c = conn.cursor()
     active = 0 if publish_at is not None else 1
     _exec(c, f"""
-        INSERT INTO events (chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at)
-        VALUES (?, ?, ?, ?, NULL, NULL, NULL, '[]', ?, ?, ?, ?)
+        INSERT INTO events (chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at, leader_since)
+        VALUES (?, ?, ?, ?, NULL, NULL, NULL, '[]', ?, ?, ?, ?, NULL)
         ON CONFLICT(chat_id) DO UPDATE SET
             active=excluded.active, hold_seconds=excluded.hold_seconds,
             event_text=excluded.event_text, leader_id=NULL, leader_name=NULL,
             deadline=NULL, notified='[]', event_type=excluded.event_type,
             chance=excluded.chance, creator_id=excluded.creator_id,
-            publish_at=excluded.publish_at
+            publish_at=excluded.publish_at, leader_since=NULL
     """, (chat_id, active, hold_seconds, event_text, event_type, chance, creator_id, publish_at))
     conn.commit()
     conn.close()
@@ -267,10 +389,14 @@ def publish_event(chat_id: int):
     conn.close()
 
 
-def set_leader(chat_id: int, leader_id: int, leader_name: str, deadline: float):
+def set_leader(chat_id: int, leader_id: int, leader_name: str, deadline: float, leader_since: float = None):
     conn = _connect()
     c = conn.cursor()
-    _exec(c, "UPDATE events SET leader_id=?, leader_name=?, deadline=?, notified='[]' WHERE chat_id=?", (leader_id, leader_name, deadline, chat_id))
+    _exec(
+        c,
+        "UPDATE events SET leader_id=?, leader_name=?, deadline=?, leader_since=?, notified='[]' WHERE chat_id=?",
+        (leader_id, leader_name, deadline, leader_since if leader_since is not None else time.time(), chat_id),
+    )
     conn.commit()
     conn.close()
 
@@ -303,7 +429,7 @@ def record_gift_win(chat_id: int, user_id: int):
 def deactivate_event(chat_id: int):
     conn = _connect()
     c = conn.cursor()
-    _exec(c, "UPDATE events SET active=0, leader_id=NULL, leader_name=NULL, deadline=NULL, notified='[]', publish_at=NULL WHERE chat_id=?", (chat_id,))
+    _exec(c, "UPDATE events SET active=0, leader_id=NULL, leader_name=NULL, deadline=NULL, leader_since=NULL, notified='[]', publish_at=NULL WHERE chat_id=?", (chat_id,))
     conn.commit()
     conn.close()
 

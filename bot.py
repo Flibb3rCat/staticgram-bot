@@ -1312,35 +1312,32 @@ async def event_status_cb(cb: types.CallbackQuery):
     if not can_manage_event(cb.from_user.id, event):
         await cb.answer("У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
-
     if not event or not event["active"]:
         if event and event.get("publish_at"):
             when = datetime.datetime.fromtimestamp(event["publish_at"]).strftime("%H:%M")
-            text = f'⏳ <b>Статус:</b> ивент запланирован на <b>{when}</b>.'
+            text = f"⏳ Статус: ивент запланирован на {when}."
         else:
-            text = "🛑 <b>Статус:</b> ивент неактивен."
+            text = "🛑 Статус: ивент неактивен."
     elif event["event_type"] == "gift":
         text = (
-            f"✅ <b>Статус:</b> активен\n"
-            f"🎁 Шанс приза: <b>{event['chance']:g}%</b>\n"
-            f"Выдач подарков: <b>{len(event['notified'])}</b>\n"
+            f"✅ Статус: активен\n"
+            f"🎁 Шанс приза: {event['chance']:g}%\n"
+            f"Выдач подарков: {len(event['notified'])}\n"
             f"Работает до отмены."
         )
     elif event["leader_id"]:
-        left = max(0, int(event["deadline"] - time.time()))
+        left = db.remaining_seconds(event)
         time_str = f"{left // 60} мин {left % 60} сек" if left >= 60 else f"{left} сек"
         text = (
-            f"✅ <b>Статус:</b> активен\n"
-            f"⏳ Осталось: <b>{time_str}</b>\n"
+            f"✅ Статус: активен\n"
+            f"⏳ Осталось: {time_str}\n"
             f"👑 Лидер: {event['leader_name']}"
         )
     else:
-        text = "✅ <b>Статус:</b> активен (ожидание первого сообщения)"
+        text = "✅ Статус: активен (ожидание первого сообщения)"
 
-    live = bool(event and (event["active"] or event.get("publish_at")))
-    markup = InlineKeyboardMarkup(inline_keyboard=[]) if live else back_keyboard("back_to_main")
-    await cb.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    # Всплывашка, а не редактирование сообщения: панель управления остаётся на месте.
+    await cb.answer(text[:200], show_alert=True)
 
 
 # --- ЛОГИКА ПЕРЕБИВА В ГРУППЕ ---
@@ -1391,8 +1388,9 @@ async def on_group_message(message: types.Message):
     if not has_active_sub(user.id) and not is_admin(user.id):
         return
 
-    deadline = time.time() + event["hold_seconds"]
-    db.set_leader(message.chat.id, user.id, name, deadline)
+    now = time.time()
+    deadline = now + event["hold_seconds"]
+    db.set_leader(message.chat.id, user.id, name, deadline, leader_since=now)
     log.info(
         "Новый лидер в %s: %s, hold=%ss, deadline=%s",
         message.chat.id, user.id, event["hold_seconds"], deadline,
@@ -1415,19 +1413,19 @@ async def check_time_callback(cb: types.CallbackQuery):
     chat_id = int(cb.data.split(":")[1])
     event = db.get_event(chat_id)
     
-    if not event or not event["active"] or not event["deadline"] or not event["leader_id"]:
+    if not event or not event["active"] or not event["leader_id"] or not db.effective_deadline(event):
         await cb.answer("Ивент завершен или лидер еще не определен.", show_alert=True)
         return
-        
-    left = max(0, int(event["deadline"] - time.time()))
-    
+
+    left = db.remaining_seconds(event)
+
     if left >= 60:
         mins = left // 60
         secs = left % 60
         time_str = f"{mins} мин {secs} сек"
     else:
         time_str = f"{left} сек"
-    
+
     leader_name = event['leader_name']
     if "<a href=" in leader_name:
         match = re.search(r'>(.*?)</a>', leader_name)
@@ -1533,9 +1531,12 @@ async def timer_loop():
             for ev in db.get_all_active_events():
                 if ev["event_type"] != "bump":
                     continue
-                if ev["leader_id"] is None or ev["deadline"] is None:
+                if ev["leader_id"] is None:
                     continue
-                left = ev["deadline"] - now
+                deadline = db.effective_deadline(ev)
+                if not deadline:
+                    continue
+                left = deadline - now
                 notified = set(ev["notified"])
 
                 for t in config.THRESHOLDS:
@@ -1556,7 +1557,7 @@ async def timer_loop():
                 if left <= 0:
                     log.info(
                         "Ивент завершён в %s: hold=%ss, deadline=%s, now=%s",
-                        ev["chat_id"], ev["hold_seconds"], ev["deadline"], now,
+                        ev["chat_id"], ev["hold_seconds"], deadline, now,
                     )
                     try:
                         await bot.send_message(
