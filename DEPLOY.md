@@ -1,6 +1,6 @@
 # Деплой бота: GitHub Actions + Supabase PostgreSQL
 
-Схема: **GitHub Actions (бесплатно, без карты)** + **Supabase PostgreSQL**. Бот работает через long polling, поэтому ему не нужен публичный адрес или вебхук — нужен только запущенный процесс с доступом в интернет.
+Схема: **Supabase Cron → GitHub Actions → Supabase PostgreSQL**. Всё бесплатно, без карты. Бот работает через long polling, поэтому ему не нужен публичный адрес или вебхук — нужен только запущенный процесс с доступом в интернет.
 
 ## Текущее состояние
 
@@ -10,33 +10,43 @@
 - ID в схеме используют `BIGINT` — обычный `INTEGER` не вмещает Telegram ID.
 - Новый токен записан в `.env` и в **Secrets → Actions** (`BOT_TOKEN`), в код не попадал.
 - Репозиторий: `https://github.com/Flibb3rCat/staticgram-bot` (публичный; секретов в файлах нет).
-- Workflow: `.github/workflows/bot.yml` — запуск каждые 5 минут + кнопка **Run workflow**, лимит одной копии через `concurrency`.
+- Workflow `.github/workflows/bot.yml`: запуск по `workflow_dispatch`, `concurrency` не допускает параллельных копий.
 - Каждый запуск работает ~270 секунд (`BOT_RUN_SECONDS`), затем корректно останавливает polling.
+- ** Supabase Cron (`pg_cron` + `pg_net`) каждые 5 минут вызывает GitHub API и запускает workflow.** Проверено: задание `staticgram-bot-dispatch` активно, запросы возвращают HTTP 204, ранны зелёные.
+- Встроенный `on.schedule` в workflow оставлен как запасной, но GitHub не доставлял эти события вовремя — основным считается Supabase Cron.
 - Render не используется: при создании Blueprint он запросил привязку карты/верификацию личности.
 
 ## 1. Как это работает
 
-`.github/workflows/bot.yml`:
+1. `pg_cron` в Supabase раз в 5 минут выполняет `public.dispatch_bot_workflow()`.
+2. Функция через `pg_net` делает `POST https://api.github.com/repos/Flibb3rCat/staticgram-bot/actions/workflows/434702321/dispatches` с заголовком `Authorization: Bearer <токен GitHub CLI>` и телом `{"ref":"main"}`.
+3. GitHub запускает workflow `StaticGram bot` (событие `workflow_dispatch`).
+4. Workflow ставит Python 3.13, `pip install -r requirements.txt`, выполняет `python bot.py`.
+5. Бот подключается к PostgreSQL и long-polling к Telegram, через 270 секунд сам останавливается (`dp.stop_polling()`).
+6. `concurrency` ставит новые запуски в очередь, если предыдущий ещё идёт — параллельных копий не бывает.
 
-- `on.schedule: '*/5 * * * *'` — запуск каждые 5 минут;
-- `workflow_dispatch` — запуск вручную через Actions → StaticGram bot → Run workflow;
-- `timeout-minutes: 6` — страховка, если процесс не завершился сам;
-- `concurrency: staticgram-bot` — исключает параллельные запуски;
-- Python 3.13, `pip install -r requirements.txt`, `python bot.py`;
-- `BOT_RUN_SECONDS=270` — бот сам вызывает `dp.stop_polling()` и завершается до конца лимита.
+Между запусками возможны короткие паузы в ответах бота. Все данные хранятся в PostgreSQL, поэтому ничего не теряется.
 
-GitHub может задерживать запланированные запуски на несколько минут — это нормально. Между запусками бот недоступен, но вся состояние хранится в PostgreSQL, поэтому данные не теряются.
+## 2. Секреты и токены
 
-## 2. Секреты репозитория
-
-Settings → Secrets and variables → Actions:
+### GitHub Secrets (Settings → Secrets and variables → Actions)
 
 - `BOT_TOKEN` — токен из @BotFather;
 - `DATABASE_URL` — строка Supabase Transaction pooler.
 
 `STATICGRAM_API_BASE=https://api.staticgram.top` задан прямо в workflow (не секрет).
 
-Секреты можно обновить: **Edit** → новое значение → затем **Run workflow** для проверки.
+### Supabase
+
+В таблице `public.bot_dispatch_secret` (одна строка) лежит OAuth-токен GitHub CLI, который нужен `pg_cron` для вызова GitHub API. Таблица закрыта от `anon`/`authenticated`, функция `public.dispatch_bot_workflow()` создана с `security definer`.
+
+Если токен GitHub CLI сменился (например, после перелогина), обновите его локально:
+
+```powershell
+.\venv\Scripts\python.exe update_dispatch_token.py
+```
+
+Скрипт берёт токен из `gh auth token` и `DATABASE_URL` из `.env`; секреты никуда не выводятся.
 
 ## 3. База данных
 
@@ -72,13 +82,14 @@ copy .env.example .env
 
 ## 5. Проверка после запуска
 
-1. Actions → последний run → зелёный статус; в логе есть `Бот запущен` и нет `BOT_TOKEN не задан` / ошибок БД.
-2. `/start` отвечает.
-3. Админ-панель открывается.
-4. Выдача подписки пишется в лог-чат с кнопкой «Откатить».
-5. Добавление админа работает.
-6. Уведомления о подписке приходят.
-7. После нового запуска данные на месте (в PostgreSQL).
+1. Supabase → SQL Editor: `select jobid, jobname, schedule, active from cron.job where jobname = 'staticgram-bot-dispatch';` → активно, `*/5 * * * *`.
+2. GitHub → Actions → последний run зелёный; в логе `Бот запущен`, `Run polling for bot @besteventbot`, `Polling stopped`, нет ошибок БД.
+3. `/start` отвечает.
+4. Админ-панель открывается.
+5. Выдача подписки пишется в лог-чат с кнопкой «Откатить».
+6. Добавление админа работает.
+7. Уведомления о подписке приходят.
+8. После нового запуска данные на месте (в PostgreSQL).
 
 ## 6. Если нужно вернуться на Render
 

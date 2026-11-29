@@ -2,7 +2,7 @@
 
 Telegram bot for StaticGram events, subscriptions and admin management. Long polling, no webhook required.
 
-Deployment: **GitHub Actions (every 5 minutes, no card required) + Supabase PostgreSQL**. See [DEPLOY.md](DEPLOY.md) for details.
+Deployment: **Supabase Cron → GitHub Actions → Supabase PostgreSQL** (free, no card). See [DEPLOY.md](DEPLOY.md) for details.
 
 ## Run locally
 
