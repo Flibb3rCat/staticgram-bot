@@ -1,0 +1,488 @@
+# db.py
+import os
+import sqlite3
+import json
+import datetime
+import time
+
+DB_PATH = "bot.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USE_PG = bool(DATABASE_URL)
+
+if USE_PG:
+    try:
+        import psycopg
+    except ImportError as e:
+        raise RuntimeError(
+            "DATABASE_URL задан, но драйвер psycopg не установлен. "
+            "Выполни: pip install 'psycopg[binary]'"
+        ) from e
+
+
+def _connect():
+    if USE_PG:
+        # Пулеры (Supabase/Neon) не всегда поддерживают prepared statements.
+        # Нам они не нужны — отключаем, чтобы любая строка подключения работала.
+        return psycopg.connect(DATABASE_URL, prepare_threshold=None)
+    return sqlite3.connect(DB_PATH)
+
+
+def _q(sql: str) -> str:
+    """SQLite использует ?, PostgreSQL — %s."""
+    return sql.replace("?", "%s") if USE_PG else sql
+
+
+def _exec(cursor, sql: str, params=None):
+    sql = _q(sql)
+    if params is None:
+        return cursor.execute(sql)
+    return cursor.execute(sql, params)
+
+
+def init_db():
+    """Создаёт и обновляет структуру. Устойчив к обрывам соединения пулера."""
+    if USE_PG:
+        def run(sql, fetch=False):
+            last_error = None
+            for attempt in range(4):
+                conn = None
+                try:
+                    conn = psycopg.connect(
+                        DATABASE_URL, prepare_threshold=None,
+                        connect_timeout=10, autocommit=True,
+                    )
+                    cur = conn.cursor()
+                    cur.execute(sql)
+                    return cur.fetchall() if fetch else None
+                except Exception as e:
+                    last_error = e
+                    time.sleep(0.5)
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            raise last_error
+    else:
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+
+        def run(sql, fetch=False):
+            c.execute(sql)
+            return c.fetchall() if fetch else None
+
+    run("""
+        CREATE TABLE IF NOT EXISTS events (
+            chat_id      BIGINT PRIMARY KEY,
+            active       INTEGER NOT NULL DEFAULT 1,
+            hold_seconds INTEGER NOT NULL,
+            event_text   TEXT,
+            leader_id    BIGINT,
+            leader_name  TEXT,
+            deadline     REAL,
+            notified     TEXT DEFAULT '[]'
+        )
+    """)
+    run("""
+        CREATE TABLE IF NOT EXISTS known_groups (
+            chat_id BIGINT PRIMARY KEY,
+            title   TEXT
+        )
+    """)
+    run("""
+        CREATE TABLE IF NOT EXISTS subscriptions (
+            user_id    BIGINT PRIMARY KEY,
+            username   TEXT,
+            expires_at TEXT,
+            status     TEXT DEFAULT 'active'
+        )
+    """)
+    run("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+    run("""
+        CREATE TABLE IF NOT EXISTS subscription_notifications (
+            user_id BIGINT PRIMARY KEY,
+            sent_3d INTEGER DEFAULT 0,
+            sent_1d INTEGER DEFAULT 0,
+            sent_expired INTEGER DEFAULT 0
+        )
+    """)
+    run("""
+        CREATE TABLE IF NOT EXISTS admins (
+            user_id BIGINT PRIMARY KEY,
+            username TEXT
+        )
+    """)
+    # Миграция: новые поля для типов ивентов и отложенной публикации
+    if USE_PG:
+        existing = {row[0] for row in run(
+            "SELECT column_name FROM information_schema.columns WHERE table_name='events'",
+            fetch=True,
+        ) or []}
+    else:
+        existing = {row[1] for row in run("PRAGMA table_info(events)", fetch=True) or []}
+    for column, definition in (
+        ("event_type", "TEXT DEFAULT 'bump'"),
+        ("chance", "REAL DEFAULT 0"),
+        ("creator_id", "BIGINT"),
+        ("publish_at", "REAL"),
+    ):
+        if column not in existing:
+            run(f"ALTER TABLE events ADD COLUMN {column} {definition}")
+    if not USE_PG:
+        conn.commit()
+        conn.close()
+
+
+def get_setting(key):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT value FROM settings WHERE key=?", (key,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def set_setting(key, value):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    conn.commit()
+    conn.close()
+
+
+EVENT_COLUMNS = "chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at"
+
+
+def _row_to_dict(row):
+    if row is None: return None
+    keys = ["chat_id", "active", "hold_seconds", "event_text", "leader_id", "leader_name", "deadline", "notified", "event_type", "chance", "creator_id", "publish_at"]
+    d = dict(zip(keys, row))
+    d["notified"] = json.loads(d["notified"] or "[]")
+    d["event_type"] = d["event_type"] or "bump"
+    d["chance"] = d["chance"] or 0
+    return d
+
+
+def get_event(chat_id: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, f"SELECT {EVENT_COLUMNS} FROM events WHERE chat_id=?", (chat_id,))
+    row = c.fetchone()
+    conn.close()
+    return _row_to_dict(row)
+
+
+def get_all_active_events():
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, f"SELECT {EVENT_COLUMNS} FROM events WHERE active=1")
+    rows = c.fetchall()
+    conn.close()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_all_events():
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, f"SELECT {EVENT_COLUMNS} FROM events")
+    rows = c.fetchall()
+    conn.close()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_scheduled_events():
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, f"SELECT {EVENT_COLUMNS} FROM events WHERE active=0 AND publish_at IS NOT NULL")
+    rows = c.fetchall()
+    conn.close()
+    return [_row_to_dict(r) for r in rows]
+
+
+def upsert_event(chat_id: int, hold_seconds: int, event_text: str,
+                 creator_id: int = None, event_type: str = "bump",
+                 chance: float = 0, publish_at: float = None):
+    conn = _connect()
+    c = conn.cursor()
+    active = 0 if publish_at is not None else 1
+    _exec(c, f"""
+        INSERT INTO events (chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at)
+        VALUES (?, ?, ?, ?, NULL, NULL, NULL, '[]', ?, ?, ?, ?)
+        ON CONFLICT(chat_id) DO UPDATE SET
+            active=excluded.active, hold_seconds=excluded.hold_seconds,
+            event_text=excluded.event_text, leader_id=NULL, leader_name=NULL,
+            deadline=NULL, notified='[]', event_type=excluded.event_type,
+            chance=excluded.chance, creator_id=excluded.creator_id,
+            publish_at=excluded.publish_at
+    """, (chat_id, active, hold_seconds, event_text, event_type, chance, creator_id, publish_at))
+    conn.commit()
+    conn.close()
+
+
+def publish_event(chat_id: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "UPDATE events SET active=1, publish_at=NULL WHERE chat_id=?", (chat_id,))
+    conn.commit()
+    conn.close()
+
+
+def set_leader(chat_id: int, leader_id: int, leader_name: str, deadline: float):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "UPDATE events SET leader_id=?, leader_name=?, deadline=?, notified='[]' WHERE chat_id=?", (leader_id, leader_name, deadline, chat_id))
+    conn.commit()
+    conn.close()
+
+
+def mark_notified(chat_id: int, threshold: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT notified FROM events WHERE chat_id=?", (chat_id,))
+    row = c.fetchone()
+    notified = json.loads(row[0] or "[]") if row else []
+    if threshold not in notified: notified.append(threshold)
+    _exec(c, "UPDATE events SET notified=? WHERE chat_id=?", (json.dumps(notified), chat_id))
+    conn.commit()
+    conn.close()
+
+
+def record_gift_win(chat_id: int, user_id: int):
+    """Считает каждую выдачу подарка, даже повторную тому же пользователю."""
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT notified FROM events WHERE chat_id=?", (chat_id,))
+    row = c.fetchone()
+    wins = json.loads(row[0] or "[]") if row else []
+    wins.append(user_id)
+    _exec(c, "UPDATE events SET notified=? WHERE chat_id=?", (json.dumps(wins), chat_id))
+    conn.commit()
+    conn.close()
+
+
+def deactivate_event(chat_id: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "UPDATE events SET active=0, leader_id=NULL, leader_name=NULL, deadline=NULL, notified='[]', publish_at=NULL WHERE chat_id=?", (chat_id,))
+    conn.commit()
+    conn.close()
+
+
+def add_known_group(chat_id: int, title: str):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "INSERT INTO known_groups (chat_id, title) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title", (chat_id, title))
+    conn.commit()
+    conn.close()
+
+
+def get_known_groups():
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT chat_id, title FROM known_groups")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def set_subscription(user_id: int, username: str, expires_at: str, sub_type: str = "Premium"):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, """
+        INSERT INTO subscriptions (user_id, username, expires_at, status) 
+        VALUES (?, ?, ?, ?) 
+        ON CONFLICT(user_id) DO UPDATE SET 
+            username=excluded.username, 
+            expires_at=excluded.expires_at, 
+            status=excluded.status
+    """, (user_id, username, expires_at, sub_type))
+    conn.commit()
+    conn.close()
+    # Новая подписка = новый цикл: старые напоминания сбрасываем.
+    reset_subscription_notifications(user_id)
+
+
+def reset_subscription_notifications(user_id: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, """
+        INSERT INTO subscription_notifications (user_id, sent_3d, sent_1d, sent_expired)
+        VALUES (?, 0, 0, 0)
+        ON CONFLICT(user_id) DO UPDATE SET
+            sent_3d=0, sent_1d=0, sent_expired=0
+    """, (user_id,))
+    conn.commit()
+    conn.close()
+
+
+def get_subscription_notifications(user_id: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT sent_3d, sent_1d, sent_expired FROM subscription_notifications WHERE user_id=?", (user_id,))
+    row = c.fetchone()
+    conn.close()
+    if not row:
+        return {"3d": False, "1d": False, "expired": False}
+    return {"3d": bool(row[0]), "1d": bool(row[1]), "expired": bool(row[2])}
+
+
+def mark_subscription_notified(user_id: int, stage: str):
+    column = {"3d": "sent_3d", "1d": "sent_1d", "expired": "sent_expired"}.get(stage)
+    if not column:
+        return
+    conn = _connect()
+    c = conn.cursor()
+    if USE_PG:
+        c.execute("INSERT INTO subscription_notifications (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING", (user_id,))
+    else:
+        c.execute("INSERT OR IGNORE INTO subscription_notifications (user_id) VALUES (?)", (user_id,))
+    _exec(c, f"UPDATE subscription_notifications SET {column}=1 WHERE user_id=?", (user_id,))
+    conn.commit()
+    conn.close()
+
+
+def get_subscription(user_id: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT user_id, username, expires_at, status FROM subscriptions WHERE user_id=?", (user_id,))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+
+def get_all_subscriptions():
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT user_id, username, expires_at, status FROM subscriptions")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def add_admin(user_id: int, username: str):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, """
+        INSERT INTO admins (user_id, username) VALUES (?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET username=excluded.username
+    """, (user_id, username))
+    conn.commit()
+    conn.close()
+
+
+def is_admin(user_id: int) -> bool:
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT 1 FROM admins WHERE user_id=?", (user_id,))
+    row = c.fetchone()
+    conn.close()
+    return row is not None
+
+
+def get_admins():
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT user_id, username FROM admins")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def remove_subscription(user_id: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "DELETE FROM subscriptions WHERE user_id=?", (user_id,))
+    deleted = c.rowcount
+    _exec(c, "DELETE FROM subscription_notifications WHERE user_id=?", (user_id,))
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def remove_subscription_by_username(username: str):
+    conn = _connect()
+    c = conn.cursor()
+    uname = username.lstrip("@")
+    _exec(c, "SELECT user_id FROM subscriptions WHERE lower(username)=lower(?)", (uname,))
+    ids = [row[0] for row in c.fetchall()]
+    _exec(c, "DELETE FROM subscriptions WHERE lower(username)=lower(?)", (uname,))
+    deleted = c.rowcount
+    for uid in ids:
+        _exec(c, "DELETE FROM subscription_notifications WHERE user_id=?", (uid,))
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def remove_all_subscriptions():
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "DELETE FROM subscriptions")
+    deleted = c.rowcount
+    _exec(c, "DELETE FROM subscription_notifications")
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def change_subscription_time(user_id: int, delta_days: int, username: str = None):
+    """Изменяет оставшееся время подписки на delta_days. Возвращает новую дату или None."""
+    if not delta_days:
+        sub = get_subscription(user_id)
+        return sub[2] if sub else None
+
+    today = datetime.date.today()
+    sub = get_subscription(user_id)
+    if not sub:
+        if delta_days < 0:
+            return None
+        new_exp = today + datetime.timedelta(days=delta_days)
+        set_subscription(user_id, username or str(user_id), new_exp.strftime("%Y-%m-%d"), "Premium")
+        return new_exp.strftime("%Y-%m-%d")
+
+    try:
+        current = datetime.datetime.strptime(sub[2], "%Y-%m-%d").date()
+    except Exception:
+        current = today
+    if current < today:
+        current = today
+
+    new_exp = current + datetime.timedelta(days=delta_days)
+    if new_exp < today:
+        remove_subscription(user_id)
+        return None
+
+    new_str = new_exp.strftime("%Y-%m-%d")
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "UPDATE subscriptions SET expires_at=? WHERE user_id=?", (new_str, user_id))
+    conn.commit()
+    conn.close()
+    # Дата изменилась — напоминания должны считаться заново.
+    reset_subscription_notifications(user_id)
+    return new_str
+
+
+def get_subscription_time_left(user_id: int):
+    sub = get_subscription(user_id)
+    if not sub:
+        return 0, 0
+    expires_at = sub[2]
+    try:
+        exp_date = datetime.datetime.strptime(expires_at, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+        now = datetime.datetime.now()
+        if now > exp_date:
+            return 0, 0
+
+        delta = exp_date - now
+        days = delta.days
+        hours = delta.seconds // 3600
+        return days, hours
+    except:
+        return 0, 0

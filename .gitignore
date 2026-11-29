@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.log
+
+.env
+bot.db
+bot.db.bak
+bot.py.bak
+db.py.bak
+
+.venv/
+venv/
