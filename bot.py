@@ -1393,26 +1393,20 @@ async def on_group_message(message: types.Message):
 
     deadline = time.time() + event["hold_seconds"]
     db.set_leader(message.chat.id, user.id, name, deadline)
+    log.info(
+        "Новый лидер в %s: %s, hold=%ss, deadline=%s",
+        message.chat.id, user.id, event["hold_seconds"], deadline,
+    )
 
+    # Все события хода ивента публикуются в группе, личка не используется.
+    kb = InlineKeyboardBuilder()
+    kb.button(text="⏱ Узнать время", callback_data=f"checktime:{message.chat.id}")
     await message.answer(
         f"{emoji('crown')} Теперь лидерство у {name}!\n"
         f"Держись {fmt_seconds(event['hold_seconds'])}.",
+        reply_markup=kb.as_markup(),
         parse_mode="HTML",
     )
-
-    # Кнопки — только в личке, в группе никаких панелей управления.
-    try:
-        kb = InlineKeyboardBuilder()
-        kb.button(text="⏱ Узнать время", callback_data=f"checktime:{message.chat.id}")
-        kb.button(text="Назад", callback_data="back_to_main", icon_custom_emoji_id="425584634348836108")
-        await bot.send_message(
-            user.id,
-            f'{emoji("crown")} Ты лидер ивента!\nДержись {fmt_seconds(event["hold_seconds"])}.',
-            reply_markup=kb.as_markup(),
-            parse_mode="HTML",
-        )
-    except Exception:
-        pass
 
 
 # --- ОБРАБОТКА КНОПКИ ВРЕМЕНИ ---
@@ -1543,25 +1537,27 @@ async def timer_loop():
                     continue
                 left = ev["deadline"] - now
                 notified = set(ev["notified"])
-                creator_id = ev.get("creator_id") or config.OWNER_ID
 
                 for t in config.THRESHOLDS:
                     if t < ev["hold_seconds"] and 0 < left <= t and t not in notified:
                         db.mark_notified(ev["chat_id"], t)
                         icon = emoji("warn") if t >= 30 else emoji("gem")
                         time_text = f"{t // 60} мин" if t % 60 == 0 else f"{t} сек"
-                        # Статусы уходят создателю в личку, а не в группу.
+                        # Статусы идут в группу — как и в оригинальной версии бота.
                         try:
                             await bot.send_message(
-                                creator_id,
-                                f"{icon} Ивент в группе <code>{ev['chat_id']}</code>: "
-                                f"осталось <b>{time_text}</b>, лидирует {ev['leader_name']}",
+                                ev["chat_id"],
+                                f"{icon} Осталось <b>{time_text}</b>, лидирует {ev['leader_name']}",
                                 parse_mode="HTML",
                             )
                         except Exception as e:
                             log.warning(f"threshold send {ev['chat_id']}: {e}")
 
                 if left <= 0:
+                    log.info(
+                        "Ивент завершён в %s: hold=%ss, deadline=%s, now=%s",
+                        ev["chat_id"], ev["hold_seconds"], ev["deadline"], now,
+                    )
                     try:
                         await bot.send_message(
                             ev["chat_id"],
@@ -1573,15 +1569,6 @@ async def timer_loop():
                         )
                     except Exception as e:
                         log.warning(f"winner send {ev['chat_id']}: {e}")
-                    try:
-                        await bot.send_message(
-                            creator_id,
-                            f'{emoji("star")} Ивент в группе <code>{ev["chat_id"]}</code> завершён. '
-                            f"Победитель: {ev['leader_name']}",
-                            parse_mode="HTML",
-                        )
-                    except Exception:
-                        pass
                     db.deactivate_event(ev["chat_id"])
         except Exception as e:
             log.exception(f"timer_loop: {e}")
