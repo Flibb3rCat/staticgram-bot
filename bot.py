@@ -21,8 +21,9 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import InlineKeyboardMarkup, LabeledPrice, PreCheckoutQuery
+from aiogram.types import ErrorEvent, InlineKeyboardMarkup, LabeledPrice, PreCheckoutQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import config
@@ -1605,6 +1606,25 @@ async def start_health_server():
     await site.start()
     log.info(f"Health-сервер запущен на порту {port}")
     return runner
+
+
+@dp.error()
+async def handle_error(event: ErrorEvent):
+    """После простоя Telegram отдаёт пачку updates подряд — не теряем ответы из-за flood control."""
+    exc = event.exception
+    if isinstance(exc, TelegramRetryAfter):
+        wait = max(int(exc.retry_after), 1)
+        log.warning("Лимит Telegram: жду %ss и повторяю %s", wait, type(exc.method).__name__)
+        await asyncio.sleep(wait)
+        try:
+            await bot(exc.method)
+            log.info("Повтор после лимита Telegram успешен")
+        except Exception:
+            log.exception("Повтор после лимита Telegram не удался")
+        return True
+
+    log.exception("Ошибка при обработке update: %s", exc)
+    return True
 
 
 async def main():
