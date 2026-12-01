@@ -4,6 +4,7 @@ import sqlite3
 import json
 import datetime
 import math
+import re
 import time
 
 DB_PATH = "bot.db"
@@ -58,6 +59,12 @@ def display_expiry(value: str) -> str:
     if not (isinstance(value, str) and len(value) == 10):
         parsed += datetime.timedelta(hours=3)
     return parsed.strftime("%d.%m.%Y %H:%M МСК")
+
+
+def is_forever(value: str) -> bool:
+    """«Навсегда» — это срок дальше 2090 года (тариф 36500 дней)."""
+    parsed = parse_expiry(value)
+    return bool(parsed and parsed.year >= 2090)
 
 
 TIME_TYPE = "DOUBLE PRECISION" if USE_PG else "REAL"
@@ -243,10 +250,12 @@ def init_db():
     for table in ("subscriptions", "admins"):
         run(
             f"INSERT INTO bot_users (user_id, username, last_seen) "
-            f"SELECT user_id, username, {time.time()} FROM {table} "
+            f"SELECT user_id, username, {time.time()} FROM {table} WHERE TRUE "
             "ON CONFLICT(user_id) DO NOTHING"
         )
-    # Миграция: новые поля для типов ивентов и отложенной публикации
+    # Миграция: новые поля для типов ивентов и отложенной публикации.
+    # Должна идти ДО перехода на id: иначе SQLite не сможет скопировать
+    # отсутствующие колонки в новую таблицу events.
     if USE_PG:
         existing = {row[0] for row in run(
             "SELECT column_name FROM information_schema.columns WHERE table_name='events'",
@@ -263,6 +272,57 @@ def init_db():
     ):
         if column not in existing:
             run(f"ALTER TABLE events ADD COLUMN {column} {definition}")
+
+    # Миграция: один ивент на чат → несколько ивентов с числовыми ID.
+    # ID нужен, чтобы «Мои ивенты» открывали именно тот ивент, который выбрал юзер.
+    if USE_PG:
+        event_cols = {row[0] for row in run(
+            "SELECT column_name FROM information_schema.columns WHERE table_name='events'",
+            fetch=True,
+        ) or []}
+        if "id" not in event_cols:
+            run("ALTER TABLE events ADD COLUMN id BIGSERIAL")
+            run("UPDATE events SET id = DEFAULT WHERE id IS NULL")
+            for (name,) in run(
+                "SELECT conname FROM pg_constraint "
+                "WHERE conrelid='events'::regclass AND contype='p'",
+                fetch=True,
+            ) or []:
+                run(f"ALTER TABLE events DROP CONSTRAINT {name}")
+            run("ALTER TABLE events ALTER COLUMN id SET NOT NULL")
+            run("ALTER TABLE events ADD PRIMARY KEY (id)")
+    else:
+        event_cols = {row[1] for row in run("PRAGMA table_info(events)", fetch=True) or []}
+        if "id" not in event_cols:
+            run(f"""
+                CREATE TABLE events_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id BIGINT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    hold_seconds INTEGER NOT NULL,
+                    event_text TEXT,
+                    leader_id BIGINT,
+                    leader_name TEXT,
+                    deadline {TIME_TYPE},
+                    notified TEXT DEFAULT '[]',
+                    event_type TEXT DEFAULT 'bump',
+                    chance REAL DEFAULT 0,
+                    creator_id BIGINT,
+                    publish_at {TIME_TYPE},
+                    leader_since {TIME_TYPE}
+                )
+            """)
+            run(
+                "INSERT INTO events_new (chat_id, active, hold_seconds, event_text, "
+                "leader_id, leader_name, deadline, notified, event_type, chance, "
+                "creator_id, publish_at, leader_since) "
+                "SELECT chat_id, active, hold_seconds, event_text, leader_id, leader_name, "
+                "deadline, notified, event_type, chance, creator_id, publish_at, leader_since "
+                "FROM events"
+            )
+            run("DROP TABLE events")
+            run("ALTER TABLE events_new RENAME TO events")
+    run("CREATE INDEX IF NOT EXISTS events_chat_active_idx ON events (chat_id, active, publish_at)")
 
     # REAL(float4) в PostgreSQL хранит время с точностью ~2 минуты — отсюда
     # «83 минуты» вместо 5. Переводим все временные поля в double precision,
@@ -315,12 +375,12 @@ def set_setting(key, value):
     conn.close()
 
 
-EVENT_COLUMNS = "chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at, leader_since"
+EVENT_COLUMNS = "id, chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at, leader_since"
 
 
 def _row_to_dict(row):
     if row is None: return None
-    keys = ["chat_id", "active", "hold_seconds", "event_text", "leader_id", "leader_name", "deadline", "notified", "event_type", "chance", "creator_id", "publish_at", "leader_since"]
+    keys = ["id", "chat_id", "active", "hold_seconds", "event_text", "leader_id", "leader_name", "deadline", "notified", "event_type", "chance", "creator_id", "publish_at", "leader_since"]
     d = dict(zip(keys, row))
     d["notified"] = json.loads(d["notified"] or "[]")
     d["event_type"] = d["event_type"] or "bump"
@@ -347,9 +407,80 @@ def remaining_seconds(event: dict) -> int:
 
 
 def get_event(chat_id: int):
+    """Активный (или ближайший запланированный) ивент чата. Для старых вызовов."""
     conn = _connect()
     c = conn.cursor()
-    _exec(c, f"SELECT {EVENT_COLUMNS} FROM events WHERE chat_id=?", (chat_id,))
+    _exec(
+        c,
+        f"SELECT {EVENT_COLUMNS} FROM events WHERE chat_id=? "
+        "ORDER BY active DESC, publish_at DESC, id DESC LIMIT 1",
+        (chat_id,),
+    )
+    row = c.fetchone()
+    conn.close()
+    return _row_to_dict(row)
+
+
+def get_event_by_id(event_id: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, f"SELECT {EVENT_COLUMNS} FROM events WHERE id=?", (event_id,))
+    row = c.fetchone()
+    conn.close()
+    return _row_to_dict(row)
+
+
+def get_events_for_chat(chat_id: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, f"SELECT {EVENT_COLUMNS} FROM events WHERE chat_id=? ORDER BY id DESC", (chat_id,))
+    rows = c.fetchall()
+    conn.close()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_active_events_for_chat(chat_id: int):
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, f"SELECT {EVENT_COLUMNS} FROM events WHERE chat_id=? AND active=1", (chat_id,))
+    rows = c.fetchall()
+    conn.close()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_user_events(user_id: int, include_all: bool = False):
+    """Ивенты, которыми можно управлять из «Мои ивенты»."""
+    conn = _connect()
+    c = conn.cursor()
+    if include_all:
+        _exec(
+            c,
+            f"SELECT {EVENT_COLUMNS} FROM events "
+            "WHERE active=1 OR publish_at IS NOT NULL ORDER BY id DESC",
+        )
+    else:
+        _exec(
+            c,
+            f"SELECT {EVENT_COLUMNS} FROM events "
+            "WHERE creator_id=? AND (active=1 OR publish_at IS NOT NULL) ORDER BY id DESC",
+            (user_id,),
+        )
+    rows = c.fetchall()
+    conn.close()
+    return [_row_to_dict(r) for r in rows]
+
+
+def find_event_by_type(chat_id: int, event_type: str):
+    """Не даём создать второй активный ивент того же типа в том же чате."""
+    conn = _connect()
+    c = conn.cursor()
+    _exec(
+        c,
+        f"SELECT {EVENT_COLUMNS} FROM events "
+        "WHERE chat_id=? AND event_type=? AND (active=1 OR publish_at IS NOT NULL) "
+        "ORDER BY id DESC LIMIT 1",
+        (chat_id, event_type),
+    )
     row = c.fetchone()
     conn.close()
     return _row_to_dict(row)
@@ -385,73 +516,94 @@ def get_scheduled_events():
 def upsert_event(chat_id: int, hold_seconds: int, event_text: str,
                  creator_id: int = None, event_type: str = "bump",
                  chance: float = 0, publish_at: float = None):
+    """Создаёт новый ивент и возвращает его номер."""
     conn = _connect()
     c = conn.cursor()
     active = 0 if publish_at is not None else 1
-    _exec(c, f"""
-        INSERT INTO events (chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at, leader_since)
+    sql = """
+        INSERT INTO events (chat_id, active, hold_seconds, event_text, leader_id, leader_name,
+                            deadline, notified, event_type, chance, creator_id, publish_at, leader_since)
         VALUES (?, ?, ?, ?, NULL, NULL, NULL, '[]', ?, ?, ?, ?, NULL)
-        ON CONFLICT(chat_id) DO UPDATE SET
-            active=excluded.active, hold_seconds=excluded.hold_seconds,
-            event_text=excluded.event_text, leader_id=NULL, leader_name=NULL,
-            deadline=NULL, notified='[]', event_type=excluded.event_type,
-            chance=excluded.chance, creator_id=excluded.creator_id,
-            publish_at=excluded.publish_at, leader_since=NULL
-    """, (chat_id, active, hold_seconds, event_text, event_type, chance, creator_id, publish_at))
+    """
+    if USE_PG:
+        sql += " RETURNING id"
+    _exec(c, sql, (chat_id, active, hold_seconds, event_text, event_type, chance, creator_id, publish_at))
+    if USE_PG:
+        event_id = c.fetchone()[0]
+    else:
+        event_id = c.lastrowid
     conn.commit()
     conn.close()
+    return event_id
 
 
-def publish_event(chat_id: int):
+def _event_filter(chat_id=None, event_id=None):
+    if event_id is not None:
+        return "id=?", (event_id,)
+    return "chat_id=?", (chat_id,)
+
+
+def publish_event(chat_id: int, event_id: int = None):
+    where, params = _event_filter(chat_id, event_id)
     conn = _connect()
     c = conn.cursor()
-    _exec(c, "UPDATE events SET active=1, publish_at=NULL WHERE chat_id=?", (chat_id,))
+    _exec(c, f"UPDATE events SET active=1, publish_at=NULL WHERE {where}", params)
     conn.commit()
     conn.close()
 
 
-def set_leader(chat_id: int, leader_id: int, leader_name: str, deadline: float, leader_since: float = None):
+def set_leader(chat_id: int, leader_id: int, leader_name: str, deadline: float,
+               leader_since: float = None, event_id: int = None):
+    where, params = _event_filter(chat_id, event_id)
     conn = _connect()
     c = conn.cursor()
     _exec(
         c,
-        "UPDATE events SET leader_id=?, leader_name=?, deadline=?, leader_since=?, notified='[]' WHERE chat_id=?",
-        (leader_id, leader_name, deadline, leader_since if leader_since is not None else time.time(), chat_id),
+        f"UPDATE events SET leader_id=?, leader_name=?, deadline=?, leader_since=?, notified='[]' WHERE {where}",
+        (leader_id, leader_name, deadline, leader_since if leader_since is not None else time.time(), *params),
     )
     conn.commit()
     conn.close()
 
 
-def mark_notified(chat_id: int, threshold: int):
+def mark_notified(chat_id: int, threshold: int, event_id: int = None):
+    where, params = _event_filter(chat_id, event_id)
     conn = _connect()
     c = conn.cursor()
-    _exec(c, "SELECT notified FROM events WHERE chat_id=?", (chat_id,))
+    _exec(c, f"SELECT notified FROM events WHERE {where}", params)
     row = c.fetchone()
     notified = json.loads(row[0] or "[]") if row else []
     if threshold not in notified: notified.append(threshold)
-    _exec(c, "UPDATE events SET notified=? WHERE chat_id=?", (json.dumps(notified), chat_id))
+    _exec(c, f"UPDATE events SET notified=? WHERE {where}", (json.dumps(notified), *params))
     conn.commit()
     conn.close()
 
 
-def record_gift_win(chat_id: int, user_id: int):
+def record_gift_win(chat_id: int, user_id: int, event_id: int = None):
     """Считает каждую выдачу подарка, даже повторную тому же пользователю."""
+    where, params = _event_filter(chat_id, event_id)
     conn = _connect()
     c = conn.cursor()
-    _exec(c, "SELECT notified FROM events WHERE chat_id=?", (chat_id,))
+    _exec(c, f"SELECT notified FROM events WHERE {where}", params)
     row = c.fetchone()
     wins = json.loads(row[0] or "[]") if row else []
     wins.append(user_id)
-    _exec(c, "UPDATE events SET notified=? WHERE chat_id=?", (json.dumps(wins), chat_id))
+    _exec(c, f"UPDATE events SET notified=? WHERE {where}", (json.dumps(wins), *params))
     conn.commit()
     conn.close()
     return len(wins)
 
 
-def deactivate_event(chat_id: int):
+def deactivate_event(chat_id: int, event_id: int = None):
+    where, params = _event_filter(chat_id, event_id)
     conn = _connect()
     c = conn.cursor()
-    _exec(c, "UPDATE events SET active=0, leader_id=NULL, leader_name=NULL, deadline=NULL, leader_since=NULL, notified='[]', publish_at=NULL WHERE chat_id=?", (chat_id,))
+    _exec(
+        c,
+        f"UPDATE events SET active=0, leader_id=NULL, leader_name=NULL, deadline=NULL, "
+        f"leader_since=NULL, notified='[]', publish_at=NULL WHERE {where}",
+        params,
+    )
     conn.commit()
     conn.close()
 
@@ -610,6 +762,9 @@ def register_user(user_id: int, username: str = None):
         "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, last_seen=excluded.last_seen",
         (user_id, username, time.time()),
     )
+    # Подписка привязана к ID; юзернейм обновляем только для отображения.
+    if username:
+        _exec(c, "UPDATE subscriptions SET username=? WHERE user_id=?", (username, user_id))
     conn.commit()
     conn.close()
 
@@ -621,6 +776,41 @@ def get_all_bot_users():
     rows = c.fetchall()
     conn.close()
     return rows
+
+
+def find_user_by_identity(raw: str):
+    """Ищет ID по юзернейму/ID только в базе бота — без вызовов Telegram API."""
+    raw = (raw or "").strip()
+    uname = raw.lstrip("@").lower()
+    if re.fullmatch(r"\d{1,15}", raw):
+        uid = int(raw)
+        name = None
+        for table in ("bot_users", "subscriptions", "admins"):
+            conn = _connect()
+            c = conn.cursor()
+            _exec(c, f"SELECT username FROM {table} WHERE user_id=?", (uid,))
+            row = c.fetchone()
+            conn.close()
+            if row and row[0]:
+                name = row[0]
+                break
+        return uid, name or str(uid)
+
+    if not re.fullmatch(r"[A-Za-z0-9_]{2,32}", uname):
+        raise ValueError("Некорректный юзернейм: латиница, цифры и _, от 2 до 32 символов.")
+
+    for table in ("bot_users", "subscriptions", "admins"):
+        conn = _connect()
+        c = conn.cursor()
+        _exec(c, f"SELECT user_id, username FROM {table} WHERE lower(username)=lower(?)", (uname,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            return row[0], row[1] or uname
+    raise ValueError(
+        "Пользователь не найден в базе бота. Попроси его сначала написать боту /start, "
+        "затем повтори операцию."
+    )
 
 
 def remove_subscription(user_id: int):
