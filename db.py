@@ -203,7 +203,8 @@ def init_db():
             leader_id    BIGINT,
             leader_name  TEXT,
             deadline     {TIME_TYPE},
-            notified     TEXT DEFAULT '[]'
+            notified     TEXT DEFAULT '[]',
+            allowed_users TEXT DEFAULT '[]'
         )
     """)
     run("""
@@ -284,6 +285,7 @@ def init_db():
         ("creator_id", "BIGINT"),
         ("publish_at", TIME_TYPE),
         ("leader_since", TIME_TYPE),
+        ("allowed_users", "TEXT DEFAULT '[]'"),
     ):
         if column not in existing:
             run(f"ALTER TABLE events ADD COLUMN {column} {definition}")
@@ -324,16 +326,17 @@ def init_db():
                     chance REAL DEFAULT 0,
                     creator_id BIGINT,
                     publish_at {TIME_TYPE},
-                    leader_since {TIME_TYPE}
+                    leader_since {TIME_TYPE},
+                    allowed_users TEXT DEFAULT '[]'
                 )
             """)
             run(
                 "INSERT INTO events_new (chat_id, active, hold_seconds, event_text, "
                 "leader_id, leader_name, deadline, notified, event_type, chance, "
-                "creator_id, publish_at, leader_since) "
+                "creator_id, publish_at, leader_since, allowed_users) "
                 "SELECT chat_id, active, hold_seconds, event_text, leader_id, leader_name, "
-                "deadline, notified, event_type, chance, creator_id, publish_at, leader_since "
-                "FROM events"
+                "deadline, notified, event_type, chance, creator_id, publish_at, leader_since, "
+                "allowed_users FROM events"
             )
             run("DROP TABLE events")
             run("ALTER TABLE events_new RENAME TO events")
@@ -390,16 +393,36 @@ def set_setting(key, value):
     conn.close()
 
 
-EVENT_COLUMNS = "id, chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at, leader_since"
+EVENT_COLUMNS = "id, chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at, leader_since, allowed_users"
+
+
+def _norm_allowed_users(raw):
+    """Нормализует allowed_users: id (\"12345\") или юзернейм без @ (\"nick\")."""
+    if raw is None:
+        return []
+    try:
+        arr = json.loads(raw) or []
+    except Exception:
+        return []
+    if not isinstance(arr, list):
+        return []
+    out = []
+    for x in arr:
+        s = str(x).strip().lstrip("@").lower()
+        if not s or s in out:
+            continue
+        out.append(s)
+    return out
 
 
 def _row_to_dict(row):
     if row is None: return None
-    keys = ["id", "chat_id", "active", "hold_seconds", "event_text", "leader_id", "leader_name", "deadline", "notified", "event_type", "chance", "creator_id", "publish_at", "leader_since"]
+    keys = ["id", "chat_id", "active", "hold_seconds", "event_text", "leader_id", "leader_name", "deadline", "notified", "event_type", "chance", "creator_id", "publish_at", "leader_since", "allowed_users"]
     d = dict(zip(keys, row))
     d["notified"] = json.loads(d["notified"] or "[]")
     d["event_type"] = d["event_type"] or "bump"
     d["chance"] = d["chance"] or 0
+    d["allowed_users"] = _norm_allowed_users(d.get("allowed_users"))
     return d
 
 
@@ -533,19 +556,19 @@ def get_scheduled_events():
 
 def upsert_event(chat_id: int, hold_seconds: int, event_text: str,
                  creator_id: int = None, event_type: str = "bump",
-                 chance: float = 0, publish_at: float = None):
+                 chance: float = 0, publish_at: float = None, allowed_users=None):
     """Создаёт новый ивент и возвращает его номер."""
     conn = _connect()
     c = conn.cursor()
     active = 0 if publish_at is not None else 1
     sql = """
         INSERT INTO events (chat_id, active, hold_seconds, event_text, leader_id, leader_name,
-                            deadline, notified, event_type, chance, creator_id, publish_at, leader_since)
-        VALUES (?, ?, ?, ?, NULL, NULL, NULL, '[]', ?, ?, ?, ?, NULL)
+                            deadline, notified, event_type, chance, creator_id, publish_at, leader_since, allowed_users)
+        VALUES (?, ?, ?, ?, NULL, NULL, NULL, '[]', ?, ?, ?, ?, NULL, ?)
     """
     if USE_PG:
         sql += " RETURNING id"
-    _exec(c, sql, (chat_id, active, hold_seconds, event_text, event_type, chance, creator_id, publish_at))
+    _exec(c, sql, (chat_id, active, hold_seconds, event_text, event_type, chance, creator_id, publish_at, json.dumps(allowed_users) if allowed_users else "[]"))
     if USE_PG:
         event_id = c.fetchone()[0]
     else:

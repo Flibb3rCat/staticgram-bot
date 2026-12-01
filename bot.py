@@ -53,6 +53,7 @@ class EventForm(StatesGroup):
     entering_text = State()
     entering_chance = State()
     entering_gift_text = State()
+    entering_exceptions = State()
     choosing_publish = State()
     entering_delay = State()
 
@@ -253,6 +254,46 @@ def event_type_name(event_type: str) -> str:
     return "Подарок за актив в чате" if event_type == "gift" else "Перебитие"
 
 
+def exceptions_prompt() -> str:
+    return (
+        f'{emoji("question")} <b>Исключения для ивента</b>\n\n'
+        "Добавь по юзернейму через запятую, например: @example,@example,@example\n"
+        "Или число ID пользователя. Кто сможет становиться лидером без подписки.\n\n"
+        "Оставь пустым, чтобы отключить исключения."
+    )
+
+
+def parse_allowed_users(raw: str):
+    """Разбирает список исключений: @nick1,@nick2 или 12345 678.
+    Возвращает список ключей: цифровой id (\"12345\") или юзернейм без @ (\"nick\")."""
+    out = []
+    for token in re.split(r"[,\s]+", (raw or "").strip()):
+        nick = token.lstrip("@").lower()
+        if not nick:
+            continue
+        uid = None
+        if re.fullmatch(r"\d{1,15}", token):
+            uid = int(token)
+        else:
+            try:
+                uid, _resolved = db.find_user_by_identity(f"@{nick}")
+            except Exception:
+                uid = None
+        key = str(uid) if uid is not None else nick
+        if key not in out:
+            out.append(key)
+    return out
+
+
+def user_in_event(event: dict, user) -> bool:
+    """Пользователь входит в число исключений ивента (может лидировать без подписки)."""
+    allowed = event.get("allowed_users") or []
+    allowed_ids = {str(x) for x in allowed if str(x).isdigit()}
+    allowed_nicks = {f"@{str(x).lstrip('@').lower()}" for x in allowed if not str(x).isdigit()}
+    nick = f"@{user.username.lower()}" if user.username else None
+    return str(user.id) in allowed_ids or bool(nick and nick in allowed_nicks)
+
+
 async def show_creation_error(source, text: str, answered: bool = False):
     """Показывает точный текст ошибки и оставляет понятный путь назад."""
     if isinstance(source, types.CallbackQuery):
@@ -387,6 +428,7 @@ def admin_panel_keyboard(owner: bool) -> InlineKeyboardMarkup:
     kb.button(text="Выдать подписку", callback_data="admin_add")
     kb.button(text="Забрать подписку", callback_data="admin_remove")
     kb.button(text="Забрать подписку у всех", callback_data="admin_remove_all")
+    kb.button(text="Заморозить все подписки", callback_data="admin_freeze_all")
     kb.button(text="Изменить время подписки", callback_data="admin_changesub")
     kb.button(text="Список пользователей", callback_data="admin_list")
     kb.button(text="Обновить бесплатную всем", callback_data="admin_free_all")
@@ -811,6 +853,25 @@ async def admin_remove_all_confirm_cb(cb: types.CallbackQuery, state: FSMContext
     await show_step(
         cb,
         f"✅ Подписки забраны у <b>{count}</b> пользователей.",
+        back_keyboard("admin_panel"),
+    )
+
+
+@dp.callback_query(F.data == "admin_freeze_all")
+async def admin_freeze_all_cb(cb: types.CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+
+    subs = db.get_all_subscriptions()
+    frozen_until = db.expiry_after_days(36500)
+    for uid, uname, exp, status in subs:
+        db.set_subscription(uid, uname, frozen_until, status or "Premium")
+
+    await show_step(
+        cb,
+        f"❄️ Подписки заморожены: <b>{len(subs)}</b>.\n\nДо <b>{db.display_expiry(frozen_until)}</b> они не истекают.",
         back_keyboard("admin_panel"),
     )
 
@@ -1422,10 +1483,40 @@ async def process_gift_text(message: types.Message, state: FSMContext):
     if not is_admin(message.from_user.id) and not has_active_sub(message.from_user.id):
         return
     await state.update_data(event_text=message.text.strip())
-    await state.set_state(EventForm.choosing_publish)
+    gift_data = await state.get_data()
+    await state.set_state(EventForm.entering_exceptions)
     await message.answer(
+        f'{emoji("gift")} <b>Подарок за актив в чате</b>\n'
+        f"Шанс приза: <b>{gift_data.get('chance') or 0:g}%</b>\n\n"
+        f"{exceptions_prompt()}",
+        reply_markup=back_keyboard("back_to_events"),
+        parse_mode="HTML",
+    )
+
+
+@dp.message(EventForm.entering_exceptions, F.text)
+async def process_exceptions(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id) and not has_active_sub(message.from_user.id):
+        return
+    data = await state.get_data()
+    allowed = parse_allowed_users(message.text)
+    await state.update_data(allowed_users=allowed)
+    await state.set_state(EventForm.choosing_publish)
+    if data.get("event_type") == "gift":
+        await message.answer(
+            f'{emoji("gift")} <b>Подарок за актив в чате</b>\n'
+            f"Шанс приза: <b>{data.get('chance') or 0:g}%</b>\n\n"
+            "Когда опубликовать ивент?",
+            reply_markup=publish_choice_keyboard("gift_publish"),
+            parse_mode="HTML",
+        )
+        return
+    await message.answer(
+        f'{emoji("crown")} <b>Перебитие</b>\n'
+        f"Длительность: <b>{fmt_seconds(data['hold_seconds'])}</b>\n\n"
         "Когда опубликовать ивент?",
-        reply_markup=publish_choice_keyboard("gift_publish"),
+        reply_markup=publish_choice_keyboard("bump_publish"),
+        parse_mode="HTML",
     )
 
 
@@ -1445,7 +1536,7 @@ async def gift_publish_now_cb(cb: types.CallbackQuery, state: FSMContext):
     event_id = db.upsert_event(
         data["chat_id"], 0, data["event_text"],
         creator_id=cb.from_user.id, event_type="gift",
-        chance=data["chance"], publish_at=None,
+        chance=data["chance"], publish_at=None, allowed_users=data.get("allowed_users") or [],
     )
     try:
         await bot.send_message(
@@ -1521,6 +1612,7 @@ async def _schedule_bump(source, state: FSMContext, minutes: int):
     event_id = db.upsert_event(
         data["chat_id"], data["hold_seconds"], data["event_text"],
         creator_id=source.from_user.id, event_type="bump", publish_at=publish_at,
+        allowed_users=data.get("allowed_users") or [],
     )
     await send_event_controls(
         source.from_user.id, data["chat_id"], "bump",
@@ -1551,7 +1643,7 @@ async def _schedule_gift(source, state: FSMContext, minutes: int):
     event_id = db.upsert_event(
         data["chat_id"], 0, data["event_text"],
         creator_id=source.from_user.id, event_type="gift",
-        chance=data["chance"], publish_at=publish_at,
+        chance=data["chance"], publish_at=publish_at, allowed_users=data.get("allowed_users") or [],
     )
     await send_event_controls(
         source.from_user.id, data["chat_id"], "gift",
@@ -1663,13 +1755,13 @@ async def finalize_event(message: types.Message, state: FSMContext):
         return
     data = await state.get_data()
     await state.update_data(event_text=message.text.strip())
-    await state.set_state(EventForm.choosing_publish)
+    await state.set_state(EventForm.entering_exceptions)
     await message.answer(
         f'{emoji("crown")} <b>Перебитие</b>\n'
         f"Длительность: <b>{fmt_seconds(data['hold_seconds'])}</b>\n\n"
-        "Когда опубликовать ивент?",
+        f"{exceptions_prompt()}",
+        reply_markup=back_keyboard("back_to_events"),
         parse_mode="HTML",
-        reply_markup=publish_choice_keyboard("bump_publish"),
     )
 
 
@@ -1688,7 +1780,7 @@ async def bump_publish_now_cb(cb: types.CallbackQuery, state: FSMContext):
     await state.clear()
     event_id = db.upsert_event(
         data["chat_id"], data["hold_seconds"], data["event_text"],
-        creator_id=cb.from_user.id, event_type="bump",
+        creator_id=cb.from_user.id, event_type="bump", allowed_users=data.get("allowed_users") or [],
     )
     try:
         await bot.send_message(data["chat_id"], data["event_text"], parse_mode="HTML")
@@ -1870,6 +1962,7 @@ async def event_restart_cb(cb: types.CallbackQuery):
         event["chat_id"], event["hold_seconds"], event["event_text"],
         creator_id=event.get("creator_id") or cb.from_user.id,
         event_type=event["event_type"], chance=event["chance"],
+        allowed_users=event.get("allowed_users") or [],
     )
     prefix = emoji("bell") if event["event_type"] == "gift" else ""
     try:
@@ -1967,7 +2060,7 @@ async def on_group_message(message: types.Message):
 
         if event["leader_id"] is not None and user.id == event["leader_id"]:
             continue
-        if not has_active_sub(user.id) and not is_admin(user.id):
+        if not user_in_event(event, user) and not has_active_sub(user.id) and not is_admin(user.id):
             continue
 
         now = time.time()
