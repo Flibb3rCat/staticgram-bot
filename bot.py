@@ -786,8 +786,8 @@ async def admin_all_events_cb(cb: types.CallbackQuery):
 
 @dp.callback_query(F.data == "back_to_admin_events")
 async def back_to_admin_events_cb(cb: types.CallbackQuery):
-    cb.data = "admin_all_events"
-    await admin_all_events_cb(cb)
+    # CallbackQuery — frozen pydantic-модель: data нельзя менять in-place.
+    await admin_all_events_cb(cb.model_copy(update={"data": "admin_all_events"}))
 
 
 @dp.callback_query(F.data == "admin_remove_all")
@@ -1762,8 +1762,8 @@ async def my_events_cb(cb: types.CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "back_to_my_events")
 async def back_to_my_events_cb(cb: types.CallbackQuery, state: FSMContext):
-    cb.data = "my_events"
-    await my_events_cb(cb, state)
+    # CallbackQuery — frozen pydantic-модель: data нельзя менять in-place.
+    await my_events_cb(cb.model_copy(update={"data": "my_events"}), state)
 
 
 async def open_event_controls(cb: types.CallbackQuery, ref: int, back_data: str):
