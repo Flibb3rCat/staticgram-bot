@@ -1196,7 +1196,7 @@ async def botinfo_subscribed(user_id: int) -> bool:
 
 def botinfo_keyboard() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text="Подписаться на @botinfo", url="https://t.me/botinfo", icon_custom_emoji_id=config.EMOJI["bell"])
+    kb.button(text="Подписаться на @botinfo", url="https://staticgram.top/botinfo", icon_custom_emoji_id=config.EMOJI["bell"])
     kb.button(text="Я подписался — проверить", callback_data="check_botinfo_sub", icon_custom_emoji_id=config.EMOJI["allow"])
     kb.adjust(1)
     return kb.as_markup()
