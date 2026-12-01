@@ -162,6 +162,25 @@ def rollback_keyboard(user_id: int, expires_at: str) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+def publish_choice_keyboard(prefix: str) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Опубликовать сейчас", callback_data=f"{prefix}:now", icon_custom_emoji_id=config.EMOJI["bell"])
+    kb.button(text="Опубликовать позже", callback_data=f"{prefix}:later")
+    kb.button(text="Назад", callback_data="back_to_events", icon_custom_emoji_id=BACK_STICKER)
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def publish_delay_keyboard(prefix: str) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for label, minutes in (("1 мин", 1), ("5 мин", 5), ("10 мин", 10), ("30 мин", 30), ("60 мин", 60)):
+        kb.button(text=label, callback_data=f"{prefix}:{minutes}")
+    kb.button(text="Своё (минуты)", callback_data=f"{prefix}:custom")
+    kb.button(text="Назад", callback_data="back_to_events", icon_custom_emoji_id=BACK_STICKER)
+    kb.adjust(3)
+    return kb.as_markup()
+
+
 def event_type_keyboard() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="Перебитие", callback_data="event_type:bump", icon_custom_emoji_id=config.EMOJI["crown"])
@@ -1262,12 +1281,10 @@ async def process_gift_text(message: types.Message, state: FSMContext):
         return
     await state.update_data(event_text=message.text.strip())
     await state.set_state(EventForm.choosing_publish)
-    kb = InlineKeyboardBuilder()
-    kb.button(text="Опубликовать сейчас", callback_data="gift_publish:now", icon_custom_emoji_id=config.EMOJI["bell"])
-    kb.button(text="Опубликовать позже", callback_data="gift_publish:later")
-    kb.button(text="Назад", callback_data="back_to_events", icon_custom_emoji_id="425584634348836108")
-    kb.adjust(1)
-    await message.answer("Когда опубликовать ивент?", reply_markup=kb.as_markup())
+    await message.answer(
+        "Когда опубликовать ивент?",
+        reply_markup=publish_choice_keyboard("gift_publish"),
+    )
 
 
 @dp.callback_query(F.data == "gift_publish:now")
@@ -1318,13 +1335,7 @@ async def gift_publish_later_cb(cb: types.CallbackQuery, state: FSMContext):
         return
     await cb.answer()
     await state.set_state(EventForm.choosing_publish)
-    kb = InlineKeyboardBuilder()
-    for label, minutes in (("1 мин", 1), ("5 мин", 5), ("10 мин", 10), ("30 мин", 30), ("60 мин", 60)):
-        kb.button(text=label, callback_data=f"gift_delay:{minutes}")
-    kb.button(text="Своё (минуты)", callback_data="gift_delay:custom")
-    kb.button(text="Назад", callback_data="back_to_events", icon_custom_emoji_id="425584634348836108")
-    kb.adjust(3)
-    await show_step(cb, "Через сколько минут опубликовать ивент?", kb.as_markup())
+    await show_step(cb, "Через сколько минут опубликовать ивент?", publish_delay_keyboard("gift_delay"))
 
 
 @dp.callback_query(F.data.startswith("gift_delay:"))
@@ -1349,7 +1360,41 @@ async def process_delay(message: types.Message, state: FSMContext):
     if not raw.isdigit() or int(raw) <= 0:
         await message.answer("Нужно целое число минут больше 0:", reply_markup=back_keyboard("back_to_events"))
         return
-    await _schedule_gift(message, state, int(raw))
+    data = await state.get_data()
+    if data.get("event_type") == "bump":
+        await _schedule_bump(message, state, int(raw))
+    else:
+        await _schedule_gift(message, state, int(raw))
+
+
+async def _schedule_bump(source, state: FSMContext, minutes: int):
+    data = await state.get_data()
+    reason = creation_block_reason(source.from_user.id, data["chat_id"], "bump")
+    if reason:
+        await state.clear()
+        await show_creation_error(source, reason, answered=isinstance(source, types.CallbackQuery))
+        return
+    await state.clear()
+    publish_at = time.time() + minutes * 60
+    event_id = db.upsert_event(
+        data["chat_id"], data["hold_seconds"], data["event_text"],
+        creator_id=source.from_user.id, event_type="bump", publish_at=publish_at,
+    )
+    await send_event_controls(
+        source.from_user.id, data["chat_id"], "bump",
+        hold_seconds=data["hold_seconds"], chat_title=data.get("chat_title"), event_id=event_id,
+    )
+    when = (datetime.datetime.now() + datetime.timedelta(minutes=minutes)).strftime("%H:%M")
+    text = (
+        f'✅ Ивент запланирован на <b>{when}</b> (через {minutes} мин).\n'
+        f"Длительность: <b>{fmt_seconds(data['hold_seconds'])}</b>\n"
+        "Сообщение появится в группе само. Управление — в этой личке."
+    )
+    markup = back_keyboard("back_to_main")
+    if isinstance(source, types.CallbackQuery):
+        await show_step(source, text, markup)
+    else:
+        await source.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
 async def _schedule_gift(source, state: FSMContext, minutes: int):
@@ -1471,37 +1516,78 @@ async def finalize_event(message: types.Message, state: FSMContext):
     if not is_admin(message.from_user.id) and not has_active_sub(message.from_user.id):
         return
     data = await state.get_data()
-    text = message.text.strip()
-    await state.clear()
-
-    chat_id = data["chat_id"]
-    reason = creation_block_reason(message.from_user.id, chat_id, "bump")
-    if reason:
-        await show_creation_error(message, reason)
-        return
-    event_id = db.upsert_event(
-        chat_id, data["hold_seconds"], text,
-        creator_id=message.from_user.id, event_type="bump",
+    await state.update_data(event_text=message.text.strip())
+    await state.set_state(EventForm.choosing_publish)
+    await message.answer(
+        f'{emoji("crown")} <b>Перебитие</b>\n'
+        f"Длительность: <b>{fmt_seconds(data['hold_seconds'])}</b>\n\n"
+        "Когда опубликовать ивент?",
+        parse_mode="HTML",
+        reply_markup=publish_choice_keyboard("bump_publish"),
     )
 
-    try:
-        await bot.send_message(chat_id, text, parse_mode="HTML")
-    except Exception as e:
-        db.deactivate_event(chat_id, event_id=event_id)
-        await message.answer(f"⚠️ Не удалось опубликовать ивент: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
-        return
 
-    # Кнопки управления — только в личке создателя, в группе их нет.
+@dp.callback_query(F.data == "bump_publish:now")
+async def bump_publish_now_cb(cb: types.CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
+        await cb.answer("У вас нет подписки!", show_alert=True)
+        return
+    await cb.answer()
+    data = await state.get_data()
+    reason = creation_block_reason(cb.from_user.id, data["chat_id"], "bump")
+    if reason:
+        await state.clear()
+        await show_creation_error(cb, reason, answered=True)
+        return
+    await state.clear()
+    event_id = db.upsert_event(
+        data["chat_id"], data["hold_seconds"], data["event_text"],
+        creator_id=cb.from_user.id, event_type="bump",
+    )
+    try:
+        await bot.send_message(data["chat_id"], data["event_text"], parse_mode="HTML")
+    except Exception as e:
+        db.deactivate_event(data["chat_id"], event_id=event_id)
+        await show_step(
+            cb,
+            f'⚠️ Не удалось опубликовать: <code>{html.escape(str(e))}</code>',
+            back_keyboard("back_to_main"),
+        )
+        return
     await send_event_controls(
-        message.from_user.id, chat_id, "bump",
+        cb.from_user.id, data["chat_id"], "bump",
         hold_seconds=data["hold_seconds"], chat_title=data.get("chat_title"), event_id=event_id,
     )
-    await message.answer(
-        f'✅ Ивент «Перебитие» запущен в <b>{data.get("chat_title", chat_id)}</b>\n'
-        f"Длительность: <b>{fmt_seconds(data['hold_seconds'])}</b>\n"
-        f"Управление — в личке бота.",
-        parse_mode="HTML",
+    await show_step(
+        cb,
+        f'✅ Ивент опубликован в <b>{data.get("chat_title", data["chat_id"])}</b>\n'
+        f"Длительность: <b>{fmt_seconds(data['hold_seconds'])}</b>\nУправление — в личке бота.",
+        back_keyboard("back_to_main"),
     )
+
+
+@dp.callback_query(F.data == "bump_publish:later")
+async def bump_publish_later_cb(cb: types.CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
+        await cb.answer("У вас нет подписки!", show_alert=True)
+        return
+    await cb.answer()
+    await state.set_state(EventForm.choosing_publish)
+    await show_step(cb, "Через сколько минут опубликовать ивент?", publish_delay_keyboard("bump_delay"))
+
+
+@dp.callback_query(F.data.startswith("bump_delay:"))
+async def bump_delay_cb(cb: types.CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
+        await cb.answer("У вас нет подписки!", show_alert=True)
+        return
+    await cb.answer()
+    value = cb.data.split(":", 1)[1]
+    if value == "custom":
+        await state.set_state(EventForm.entering_delay)
+        await show_step(cb, "Введи число минут до публикации (целое число, больше 0):", back_keyboard("back_to_events"))
+        return
+    await _schedule_bump(cb, state, int(value))
 
 
 @dp.callback_query(F.data == "noop")
@@ -1845,7 +1931,8 @@ async def timer_loop():
                 try:
                     await bot.send_message(
                         ev["chat_id"],
-                        f'{emoji("bell")} {ev["event_text"]}',
+                        (f'{emoji("bell")} {ev["event_text"]}'
+                         if ev["event_type"] == "gift" else ev["event_text"]),
                         parse_mode="HTML",
                     )
                 except Exception as e:

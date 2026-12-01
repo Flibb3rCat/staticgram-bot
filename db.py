@@ -449,21 +449,24 @@ def get_active_events_for_chat(chat_id: int):
 
 
 def get_user_events(user_id: int, include_all: bool = False):
-    """Ивенты, которыми можно управлять из «Мои ивенты»."""
+    """Только текущие и ещё не опубликованные запланированные ивенты."""
+    now = time.time()
     conn = _connect()
     c = conn.cursor()
+    live = "active=1 OR (publish_at IS NOT NULL AND publish_at > ?)"
     if include_all:
         _exec(
             c,
             f"SELECT {EVENT_COLUMNS} FROM events "
-            "WHERE active=1 OR publish_at IS NOT NULL ORDER BY id DESC",
+            f"WHERE ({live}) ORDER BY id DESC",
+            (now,),
         )
     else:
         _exec(
             c,
             f"SELECT {EVENT_COLUMNS} FROM events "
-            "WHERE creator_id=? AND (active=1 OR publish_at IS NOT NULL) ORDER BY id DESC",
-            (user_id,),
+            f"WHERE creator_id=? AND ({live}) ORDER BY id DESC",
+            (user_id, now),
         )
     rows = c.fetchall()
     conn.close()
