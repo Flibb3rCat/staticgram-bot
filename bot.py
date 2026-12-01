@@ -190,15 +190,16 @@ def event_type_keyboard() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-async def show_step(cb: types.CallbackQuery, text: str, markup: InlineKeyboardMarkup):
+async def show_step(cb: types.CallbackQuery, text: str, markup: InlineKeyboardMarkup,
+                    parse_mode: str = "HTML"):
     """Показывает шаг в том же сообщении, где была нажата кнопка. Никогда не роняет хендлер."""
     try:
-        await cb.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+        await cb.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode)
         return
     except Exception as e:
         log.warning(f"show_step edit: {e}")
     try:
-        await cb.message.answer(text, reply_markup=markup, parse_mode="HTML")
+        await cb.message.answer(text, reply_markup=markup, parse_mode=parse_mode)
     except Exception as e:
         log.warning(f"show_step answer: {e}")
 
@@ -271,12 +272,12 @@ def can_manage_event(user_id: int, event: dict) -> bool:
     return is_admin(user_id) or (event and event.get("creator_id") == user_id)
 
 
-def event_controls_markup(event_ref: int) -> InlineKeyboardMarkup:
+def event_controls_markup(event_ref: int, back_data: str = "back_to_my_events") -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="Статус", callback_data=f"event_status:{event_ref}", icon_custom_emoji_id=config.EMOJI["allow"])
     kb.button(text="Перезапустить", callback_data=f"event_restart:{event_ref}", icon_custom_emoji_id="298925179321283141")
     kb.button(text="Отмена", callback_data=f"event_cancel:{event_ref}", icon_custom_emoji_id="2118692959094759703")
-    kb.button(text="Назад", callback_data="back_to_my_events", icon_custom_emoji_id=BACK_STICKER)
+    kb.button(text="Назад", callback_data=back_data, icon_custom_emoji_id=BACK_STICKER)
     kb.button(text="Главное меню", callback_data="back_to_main", icon_custom_emoji_id=MAIN_STICKER)
     kb.adjust(2)
     return kb.as_markup()
@@ -284,7 +285,8 @@ def event_controls_markup(event_ref: int) -> InlineKeyboardMarkup:
 
 async def send_event_controls(user_id: int, chat_id: int, event_type: str,
                                hold_seconds: int = 0, chance: float = 0,
-                               chat_title: str = None, event_id: int = None):
+                               chat_title: str = None, event_id: int = None,
+                               back_data: str = "back_to_my_events"):
     """Все кнопки управления ивентом уходят в личку создателю."""
     ev = db.get_event_by_id(event_id) if event_id else db.get_event(chat_id)
     event_ref = event_id or (ev or {}).get("id") or chat_id
@@ -307,18 +309,40 @@ async def send_event_controls(user_id: int, chat_id: int, event_type: str,
         f"Номер: <b>Ивент #{event_ref}</b>\n"
         f"{place}\nТип: <b>{name}</b>\n{info}\n\n"
         "Управление только здесь, в личке бота.",
-        reply_markup=event_controls_markup(event_ref),
+        reply_markup=event_controls_markup(event_ref, back_data),
         parse_mode="HTML",
     )
 
 
+async def owner_chat_allowed(user_id: int, chat_id: int) -> bool:
+    """Овнер работает только в каналах, где он сам admin/creator."""
+    if not is_owner(user_id):
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id, config.OWNER_ID)
+        allowed = member.status in ("administrator", "creator")
+        if not allowed:
+            log.info(f"Овнер не админ в чате {chat_id}. Статус: {member.status}")
+        return allowed
+    except Exception as e:
+        log.warning(f"Не удалось проверить права овнера в {chat_id}: {e}")
+        return False
+
+
 async def get_admin_groups(user_id: int):
     groups = db.get_known_groups()
-    valid_groups = []
-    
+
+    if is_owner(user_id):
+        valid_groups = []
+        for chat_id, title in groups:
+            if await owner_chat_allowed(user_id, chat_id):
+                valid_groups.append((chat_id, title))
+        return valid_groups
+
     if is_admin(user_id):
         return groups
-        
+
+    valid_groups = []
     for chat_id, title in groups:
         try:
             member = await bot.get_chat_member(chat_id, user_id)
@@ -328,7 +352,6 @@ async def get_admin_groups(user_id: int):
                 log.info(f"Юзер {user_id} не админ в {title}. Статус: {member.status}")
         except Exception as e:
             log.warning(f"Не удалось проверить права {user_id} в {chat_id}: {e}")
-            
     return valid_groups
 
 
@@ -359,6 +382,26 @@ async def groups_keyboard(user_id: int) -> InlineKeyboardMarkup:
 
 
 # --- ЛОГИ И АДМИНКА ---
+def admin_panel_keyboard(owner: bool) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Выдать подписку", callback_data="admin_add")
+    kb.button(text="Забрать подписку", callback_data="admin_remove")
+    kb.button(text="Забрать подписку у всех", callback_data="admin_remove_all")
+    kb.button(text="Изменить время подписки", callback_data="admin_changesub")
+    kb.button(text="Список пользователей", callback_data="admin_list")
+    kb.button(text="Обновить бесплатную всем", callback_data="admin_free_all")
+    kb.button(text="Уведомление всем", callback_data="admin_broadcast")
+    kb.button(text="Запретить ивенты", callback_data="admin_ban_events", icon_custom_emoji_id=config.EMOJI["cross"])
+    kb.button(text="Разрешить ивенты", callback_data="admin_unban_events", icon_custom_emoji_id=config.EMOJI["allow"])
+    kb.button(text="Статистика", callback_data="admin_stats", icon_custom_emoji_id=config.EMOJI["gem"])
+    kb.button(text="Все ивенты", callback_data="admin_all_events", icon_custom_emoji_id=config.EMOJI["gear"])
+    if owner:
+        kb.button(text="Добавить админа", callback_data="admin_add_admin", icon_custom_emoji_id=config.EMOJI["admin"])
+    kb.button(text="Назад", callback_data="back_to_main", icon_custom_emoji_id=BACK_STICKER)
+    kb.adjust(1)
+    return kb.as_markup()
+
+
 @dp.my_chat_member()
 async def on_bot_added(event: types.ChatMemberUpdated):
     if event.chat.type in ("group", "supergroup"):
@@ -446,21 +489,8 @@ async def rollback_no_cb(cb: types.CallbackQuery):
 async def admin_cmd(message: types.Message):
     if not is_admin(message.from_user.id):
         return
-    kb = InlineKeyboardBuilder()
-    kb.button(text="Выдать подписку", callback_data="admin_add")
-    kb.button(text="Забрать подписку", callback_data="admin_remove")
-    kb.button(text="Забрать подписку у всех", callback_data="admin_remove_all")
-    kb.button(text="Изменить время подписки", callback_data="admin_changesub")
-    kb.button(text="Список пользователей", callback_data="admin_list")
-    kb.button(text="Обновить бесплатную всем", callback_data="admin_free_all")
-    kb.button(text="Уведомление всем", callback_data="admin_broadcast")
-    kb.button(text="Запретить ивенты", callback_data="admin_ban_events", icon_custom_emoji_id=config.EMOJI["cross"])
-    kb.button(text="Разрешить ивенты", callback_data="admin_unban_events", icon_custom_emoji_id=config.EMOJI["allow"])
-    if is_owner(message.from_user.id):
-        kb.button(text="Добавить админа", callback_data="admin_add_admin", icon_custom_emoji_id=config.EMOJI["admin"])
-    kb.button(text="Назад", callback_data="back_to_main", icon_custom_emoji_id="425584634348836108")
-    kb.adjust(1)
-    await message.answer("<b>Админ-панель</b>", reply_markup=kb.as_markup(), parse_mode="HTML")
+    markup = admin_panel_keyboard(is_owner(message.from_user.id))
+    await message.answer("<b>Админ-панель</b>", reply_markup=markup, parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "admin_panel")
@@ -476,22 +506,8 @@ async def admin_panel_cb(cb: types.CallbackQuery, state: FSMContext):
     except:
         pass
 
-    kb = InlineKeyboardBuilder()
-    kb.button(text="Выдать подписку", callback_data="admin_add")
-    kb.button(text="Забрать подписку", callback_data="admin_remove")
-    kb.button(text="Забрать подписку у всех", callback_data="admin_remove_all")
-    kb.button(text="Изменить время подписки", callback_data="admin_changesub")
-    kb.button(text="Список пользователей", callback_data="admin_list")
-    kb.button(text="Обновить бесплатную всем", callback_data="admin_free_all")
-    kb.button(text="Уведомление всем", callback_data="admin_broadcast")
-    kb.button(text="Запретить ивенты", callback_data="admin_ban_events", icon_custom_emoji_id=config.EMOJI["cross"])
-    kb.button(text="Разрешить ивенты", callback_data="admin_unban_events", icon_custom_emoji_id=config.EMOJI["allow"])
-    if is_owner(cb.from_user.id):
-        kb.button(text="Добавить админа", callback_data="admin_add_admin", icon_custom_emoji_id=config.EMOJI["admin"])
-    kb.button(text="Назад", callback_data="back_to_main", icon_custom_emoji_id="425584634348836108")
-    kb.adjust(1)
-    
-    await cb.message.answer("<b>Админ-панель</b>", reply_markup=kb.as_markup(), parse_mode="HTML")
+    markup = admin_panel_keyboard(is_owner(cb.from_user.id))
+    await cb.message.answer("<b>Админ-панель</b>", reply_markup=markup, parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "admin_add")
@@ -655,6 +671,123 @@ async def admin_list_cb(cb: types.CallbackQuery):
         label = f"@{safe}" if re.fullmatch(r"[A-Za-z0-9_]{4,32}", uname) else safe
         text += f"{label} (ID: {uid}) — до {exp} [{status}]\n"
     await cb.message.answer(text, parse_mode="HTML", reply_markup=back_keyboard("admin_panel"))
+
+
+def display_label(username, user_id=None) -> str:
+    name = str(username or user_id or "без имени")
+    return f"@{name}" if re.fullmatch(r"[A-Za-z0-9_]{2,32}", name) else name
+
+
+def trim_text(text: str, limit: int = 3900) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit("\n", 1)[0]
+    return cut + "\n… (список обрезан: лимит сообщения Telegram)"
+
+
+@dp.callback_query(F.data == "admin_stats")
+async def admin_stats_cb(cb: types.CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+
+    now = datetime.datetime.now()
+    subs = db.get_all_subscriptions()
+    lines = [
+        "📊 Статистика StaticGram",
+        "",
+        f"👥 Пользователей в базе: {len(db.get_all_bot_users())}",
+        f"🛡️ Админов: {len(db.get_admins())}",
+        f"💬 Групп с ботом: {len(db.get_known_groups())}",
+        f"💎 Подписок в базе: {len(subs)}",
+        f"⚙️ Текущих/запланированных ивентов: {len(db.get_user_events(0, include_all=True))}",
+    ]
+
+    active = 0
+    forever = 0
+    for uid, uname, exp, _status in subs:
+        if db.is_forever(exp):
+            forever += 1
+            label = "∞"
+        else:
+            parsed = db.parse_expiry(exp)
+            if parsed and parsed > now:
+                active += 1
+                label = f"{math.ceil((parsed - now).total_seconds() / 86400)} дн."
+            else:
+                label = "истекла"
+        lines.append(f"• {display_label(uname, uid)} (ID {uid}) — {label}; до {db.display_expiry(exp)}")
+    lines.append(f"✅ Активных срочных подписок: {active}")
+    lines.append(f"♾️ Бесконечных подписок: {forever}")
+
+    stats = db.get_payment_stats()
+    lines.extend([
+        "",
+        "💰 Оплаты",
+        "Считаются оплаты после включения учёта статистики.",
+        f"⭐ Всего получено звёзд: {stats['stars']}",
+        f"⭐ За подписки: {stats['sub_stars']}",
+        f"🛒 Покупок подписки: {stats['sub_payments']}",
+        f"Всего успешных оплат: {stats['payments']}",
+    ])
+
+    payers = db.get_payer_stats()
+    lines.append("")
+    lines.append("Кто платил (по звёздам):")
+    if payers:
+        for payer_id, uname, count, stars, days in payers:
+            lines.append(
+                f"• {display_label(uname, payer_id)} (ID {payer_id}) — "
+                f"{int(stars)}⭐, оплат {int(count)}, куплено {int(days)} дн."
+            )
+    else:
+        lines.append("• Оплат пока нет.")
+
+    recipients = db.get_recipient_purchase_days()
+    lines.append("")
+    lines.append("Кому куплены подписки:")
+    if recipients:
+        for rid, uname, days, count in recipients:
+            lines.append(
+                f"• {display_label(uname, rid)} (ID {rid}) — "
+                f"{int(days)} дн., покупок {int(count)}"
+            )
+    else:
+        lines.append("• Покупок пока нет.")
+
+    await show_step(cb, trim_text("\n".join(lines)), back_keyboard("admin_panel"), parse_mode=None)
+
+
+@dp.callback_query(F.data == "admin_all_events")
+async def admin_all_events_cb(cb: types.CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+
+    events = db.get_user_events(0, include_all=True)
+    kb = InlineKeyboardBuilder()
+    if not events:
+        text = "🗂 Все ивенты\n\nТекущих и запланированных ивентов нет."
+    else:
+        text = "🗂 Все текущие и запланированные ивенты\n\nНажми на номер, чтобы открыть управление:"
+        titles = dict(db.get_known_groups())
+        for ev in events:
+            status = "⏳" if ev.get("publish_at") and not ev["active"] else "✅"
+            kind = "подарок" if ev["event_type"] == "gift" else "перебитие"
+            place = titles.get(ev["chat_id"], str(ev["chat_id"]))
+            label = f"{status} Ивент #{ev['id']} · {kind} · {place}"
+            kb.button(text=label[:64], callback_data=f"admin_event:{ev['id']}")
+        kb.adjust(1)
+    kb.button(text="Назад", callback_data="admin_panel", icon_custom_emoji_id=BACK_STICKER)
+    await show_step(cb, text, kb.as_markup(), parse_mode=None)
+
+
+@dp.callback_query(F.data == "back_to_admin_events")
+async def back_to_admin_events_cb(cb: types.CallbackQuery):
+    cb.data = "admin_all_events"
+    await admin_all_events_cb(cb)
 
 
 @dp.callback_query(F.data == "admin_remove_all")
@@ -937,13 +1070,13 @@ async def process_pre_checkout(query: PreCheckoutQuery):
 async def process_successful_payment(message: types.Message):
     payload = message.successful_payment.invoice_payload
     amount = message.successful_payment.total_amount
-    
+    payer_id = message.from_user.id
+    payer_name = message.from_user.username or message.from_user.first_name
+
     if payload.startswith("sub_"):
         parts = payload.split("_")
         days = int(parts[1])
         target = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-        payer_id = message.from_user.id
-        payer_name = message.from_user.username or message.from_user.first_name
         user_id = payer_id
         username = payer_name
         recipient_note = ""
@@ -958,6 +1091,10 @@ async def process_successful_payment(message: types.Message):
         new_exp = db.expiry_after_days(days)
         db.set_subscription(user_id, username, new_exp, "Premium")
         db.register_user(user_id, username)
+        db.record_payment(
+            payer_id, payer_name, user_id, username,
+            days, amount, "sub", payload,
+        )
 
         await message.answer(
             f"✅ <b>Спасибо за покупку!</b>\n"
@@ -984,6 +1121,11 @@ async def process_successful_payment(message: types.Message):
         
         await start_private(message)
     else:
+        db.register_user(payer_id, payer_name)
+        db.record_payment(
+            payer_id, payer_name, payer_id, payer_name,
+            0, amount, "donation", payload,
+        )
         await message.answer(
             f"⭐ <b>Спасибо за поддержку!</b>\n"
             f"Вы пожертвовали <b>{amount} звёзд</b>.",
@@ -1477,12 +1619,16 @@ async def group_chosen(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
         return
     chat_id = int(cb.data.split(":")[1])
-    
-    if not is_admin(cb.from_user.id):
+
+    if is_owner(cb.from_user.id) or not is_admin(cb.from_user.id):
+        check_id = config.OWNER_ID if is_owner(cb.from_user.id) else cb.from_user.id
         try:
-            member = await bot.get_chat_member(chat_id, cb.from_user.id)
+            member = await bot.get_chat_member(chat_id, check_id)
             if member.status not in ("administrator", "creator"):
-                await cb.answer("❌ Вы не являетесь администратором этой группы!", show_alert=True)
+                msg = ("❌ Это не ваш канал. Ивенты можно создавать только там, "
+                       "где вы admin/creator." if is_owner(cb.from_user.id)
+                       else "❌ Вы не являетесь администратором этой группы!")
+                await cb.answer(msg, show_alert=True)
                 return
         except Exception as e:
             await cb.answer(f"❌ Ошибка проверки прав: {e}", show_alert=True)
@@ -1620,10 +1766,7 @@ async def back_to_my_events_cb(cb: types.CallbackQuery, state: FSMContext):
     await my_events_cb(cb, state)
 
 
-@dp.callback_query(F.data.startswith("my_event:"))
-async def my_event_cb(cb: types.CallbackQuery):
-    await cb.answer()
-    ref = int(cb.data.split(":")[1])
+async def open_event_controls(cb: types.CallbackQuery, ref: int, back_data: str):
     event = get_event_by_ref(ref)
     if not event or not can_manage_event(cb.from_user.id, event):
         await cb.answer("Ивент не найден или нет прав.", show_alert=True)
@@ -1632,14 +1775,30 @@ async def my_event_cb(cb: types.CallbackQuery):
         cb,
         f'{emoji("gear")} <b>Ивент #{event["id"]}</b>\n'
         f"Управление отправлено в личку бота.",
-        back_keyboard("back_to_my_events"),
+        back_keyboard(back_data),
     )
     await send_event_controls(
         cb.from_user.id, event["chat_id"], event["event_type"],
         hold_seconds=event.get("hold_seconds") or 0,
         chance=event.get("chance") or 0,
         event_id=event["id"],
+        back_data=back_data,
     )
+
+
+@dp.callback_query(F.data.startswith("my_event:"))
+async def my_event_cb(cb: types.CallbackQuery):
+    await cb.answer()
+    await open_event_controls(cb, int(cb.data.split(":")[1]), "back_to_my_events")
+
+
+@dp.callback_query(F.data.startswith("admin_event:"))
+async def admin_event_cb(cb: types.CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+    await open_event_controls(cb, int(cb.data.split(":")[1]), "back_to_admin_events")
 
 
 # --- УПРАВЛЕНИЕ ИВЕНТОМ (ТОЛЬКО В ЛИЧКЕ БОТА) ---
@@ -1690,6 +1849,9 @@ async def event_restart_cb(cb: types.CallbackQuery):
         return
     if not event:
         await cb.answer("Ивент не найден.", show_alert=True)
+        return
+    if not await owner_chat_allowed(cb.from_user.id, event["chat_id"]):
+        await cb.answer("❌ Это не ваш канал. Перезапуск ивента запрещён.", show_alert=True)
         return
     # При глобальном бане можно перезапустить текущий ивент, но не создавать новый.
     allow_ban = bool(event["active"] or event.get("publish_at"))

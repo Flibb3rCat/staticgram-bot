@@ -68,6 +68,7 @@ def is_forever(value: str) -> bool:
 
 
 TIME_TYPE = "DOUBLE PRECISION" if USE_PG else "REAL"
+PAYMENT_ID_COL = "id BIGSERIAL PRIMARY KEY" if USE_PG else "id INTEGER PRIMARY KEY AUTOINCREMENT"
 
 # Supabase-пулер открывает соединение ~0.4 с. Если делать это на каждый
 # запрос, весь event loop бота встаёт — кнопки отвечают через 5 секунд.
@@ -244,6 +245,20 @@ def init_db():
             user_id BIGINT PRIMARY KEY,
             username TEXT,
             last_seen {TIME_TYPE}
+        )
+    """)
+    run(f"""
+        CREATE TABLE IF NOT EXISTS payments (
+            {PAYMENT_ID_COL},
+            payer_id BIGINT NOT NULL,
+            payer_username TEXT,
+            recipient_id BIGINT,
+            recipient_username TEXT,
+            days INTEGER DEFAULT 0,
+            stars INTEGER NOT NULL,
+            kind TEXT DEFAULT 'sub',
+            payload TEXT,
+            created_at {TIME_TYPE} NOT NULL
         )
     """)
     # Подтягиваем уже известных пользователей из старых таблиц.
@@ -721,6 +736,79 @@ def get_all_subscriptions():
     conn = _connect()
     c = conn.cursor()
     _exec(c, "SELECT user_id, username, expires_at, status FROM subscriptions")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def record_payment(payer_id: int, payer_username: str, recipient_id: int,
+                   recipient_username: str, days: int, stars: int,
+                   kind: str = "sub", payload: str = None):
+    """Учитываем каждую успешную оплату: покупку подписки или донат."""
+    conn = _connect()
+    c = conn.cursor()
+    _exec(
+        c,
+        "INSERT INTO payments (payer_id, payer_username, recipient_id, "
+        "recipient_username, days, stars, kind, payload, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            payer_id, payer_username, recipient_id, recipient_username,
+            days, stars, kind, payload, time.time(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_payment_stats():
+    """Всего оплат, звёзд и отдельно по покупкам подписок."""
+    conn = _connect()
+    c = conn.cursor()
+    _exec(
+        c,
+        "SELECT COUNT(*), COALESCE(SUM(stars), 0), "
+        "COALESCE(SUM(CASE WHEN kind='sub' THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN kind='sub' THEN stars ELSE 0 END), 0) "
+        "FROM payments",
+    )
+    row = c.fetchone() or (0, 0, 0, 0)
+    conn.close()
+    return {
+        "payments": int(row[0]),
+        "stars": int(row[1]),
+        "sub_payments": int(row[2]),
+        "sub_stars": int(row[3]),
+    }
+
+
+def get_payer_stats(limit: int = 15):
+    """Кто платил: ID, имя, число оплат, звёзды, купленные дни."""
+    conn = _connect()
+    c = conn.cursor()
+    _exec(
+        c,
+        "SELECT payer_id, payer_username, COUNT(*), SUM(stars), "
+        "COALESCE(SUM(CASE WHEN kind='sub' THEN days ELSE 0 END), 0) "
+        "FROM payments GROUP BY payer_id, payer_username "
+        "ORDER BY SUM(stars) DESC LIMIT ?",
+        (limit,),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_recipient_purchase_days():
+    """Кому куплена подписка: сколько дней и сколько покупок."""
+    conn = _connect()
+    c = conn.cursor()
+    _exec(
+        c,
+        "SELECT recipient_id, recipient_username, SUM(days), COUNT(*) "
+        "FROM payments WHERE kind='sub' "
+        "GROUP BY recipient_id, recipient_username ORDER BY SUM(days) DESC",
+    )
     rows = c.fetchall()
     conn.close()
     return rows
