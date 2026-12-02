@@ -271,8 +271,8 @@ def exceptions_prompt() -> str:
     return (
         f'{emoji("question")} <b>Исключения для ивента</b>\n\n'
         "Добавь по юзернейму через запятую, например: @example,@example,@example\n"
-        "Или число ID пользователя. Кто сможет становиться лидером без подписки.\n\n"
-        "Оставь пустым или нажми «Без исключений», чтобы отключить исключения."
+        "Или число ID пользователя. Эти люди <b>не смогут</b> участвовать в ивенте.\n\n"
+        "Оставь пустым или нажми «Без исключений», чтобы участвовали все."
     )
 
 
@@ -295,7 +295,8 @@ def publish_choice_view(data: dict):
 
 def parse_allowed_users(raw: str):
     """Разбирает список исключений: @nick1,@nick2 или 12345 678.
-    Возвращает список ключей: цифровой id (\"12345\") или юзернейм без @ (\"nick\")."""
+    Возвращает список ключей: цифровой id (\"12345\") или юзернейм без @ (\"nick\").
+    Люди из этого списка НЕ участвуют в ивенте."""
     out = []
     for token in re.split(r"[,\s]+", (raw or "").strip()):
         nick = token.lstrip("@").lower()
@@ -315,8 +316,8 @@ def parse_allowed_users(raw: str):
     return out
 
 
-def user_in_event(event: dict, user) -> bool:
-    """Пользователь входит в число исключений ивента (может лидировать без подписки)."""
+def is_event_excluded(event: dict, user) -> bool:
+    """True, если пользователь в исключениях ивента и не должен в нём участвовать."""
     allowed = event.get("allowed_users") or []
     allowed_ids = {str(x) for x in allowed if str(x).isdigit()}
     allowed_nicks = {f"@{str(x).lstrip('@').lower()}" for x in allowed if not str(x).isdigit()}
@@ -1301,7 +1302,7 @@ async def start_group(message: types.Message):
 
 @dp.message(Command("ping"))
 async def ping_cmd(message: types.Message):
-    """Показывает реальный пинг до Telegram API и задержку доставки update."""
+    """Показывает пинг до StaticGram API (через него бот общается с Telegram)."""
     started = time.perf_counter()
     try:
         await bot.get_me()
@@ -1312,17 +1313,9 @@ async def ping_cmd(message: types.Message):
         )
         return
     api_ms = (time.perf_counter() - started) * 1000
-    try:
-        update_ms = max(
-            0.0,
-            (datetime.datetime.now(datetime.timezone.utc) - message.date).total_seconds() * 1000,
-        )
-    except Exception:
-        update_ms = 0.0
     await message.answer(
         f'{emoji("star")} <b>Понг!</b>\n'
-        f"Пинг Telegram API: <b>{api_ms:.0f} мс</b>\n"
-        f"Доставка сообщения: <b>{update_ms:.0f} мс</b>",
+        f"Пинг StaticGram API: <b>{api_ms:.0f} мс</b>",
         parse_mode="HTML",
     )
 
@@ -2107,6 +2100,10 @@ async def on_group_message(message: types.Message):
     winner_name = f"@{user.username}" if user.username else user.first_name
 
     for event in events:
+        # Исключения — это блоклист: на сообщения этих людей бот не реагирует.
+        if is_event_excluded(event, user):
+            continue
+
         if event["event_type"] == "gift":
             # Шанс проверяется при КАЖДОМ сообщении, повторные победы разрешены.
             chance = float(event["chance"] or 0)
@@ -2126,8 +2123,6 @@ async def on_group_message(message: types.Message):
             continue
 
         if event["leader_id"] is not None and user.id == event["leader_id"]:
-            continue
-        if not user_in_event(event, user) and not has_active_sub(user.id) and not is_admin(user.id):
             continue
 
         now = time.time()
