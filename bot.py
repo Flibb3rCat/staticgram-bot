@@ -1082,22 +1082,23 @@ async def buy_sub_menu(cb: types.CallbackQuery):
     await cb.answer()
     db.register_user(cb.from_user.id, cb.from_user.username or cb.from_user.first_name)
 
-    try:
-        await cb.message.delete()
-    except:
-        pass
-        
-    kb = tariff_keyboard(0)
+    # tariff_keyboard() возвращает готовую разметку — добавлять кнопки в неё нельзя.
+    kb = InlineKeyboardBuilder()
+    for days, stars in TARIFFS:
+        label = f"{days} дней — {stars} ⭐" if days < 36500 else f"Навсегда — {stars} ⭐"
+        kb.button(text=label, callback_data=f"pay:{days}:{stars}:0")
     kb.button(text="Купить для другого (@Username)", callback_data="sub_other:buy",
               icon_custom_emoji_id=config.EMOJI["star"])
-    kb.adjust(1)
+    kb.button(text="Назад", callback_data="back_to_main", icon_custom_emoji_id=BACK_STICKER)
+    kb.adjust(2)
 
     text = (
         "💎 <b>Магазин подписок</b>\n\n"
         "Выбери подходящий тариф. Оплата происходит в звёздах.\n\n"
         f'{emoji("warn")} <b>Покупая подписку, вы соглашаетесь с правилами:</b> @botinfo'
     )
-    await cb.message.answer(text, reply_markup=kb.as_markup(), parse_mode="HTML")
+    # Не удаляем исходное сообщение: после delete answer/edit часто не доходит.
+    await show_step(cb, text, kb.as_markup())
 
 
 @dp.callback_query(F.data.startswith("pay:"))
@@ -1276,33 +1277,20 @@ async def _grant_test_sub(cb: types.CallbackQuery):
     db.set_subscription(user_id, username, new_exp, "Тестовая")
     db.register_user(user_id, username)
     await cb.answer("✅ Вам выдана тестовая подписка на 1 день!", show_alert=True)
-    try:
-        await cb.message.delete()
-    except Exception:
-        pass
     text, markup = main_menu(user_id, f"@{username}" if cb.from_user.username else username)
-    await cb.message.answer(text, reply_markup=markup, parse_mode="HTML")
+    # Редактируем то же сообщение, а не удаляем его — иначе ответ может не дойти.
+    await show_step(cb, text, markup)
 
 
 @dp.callback_query(F.data == "get_test_sub")
 async def get_test_sub_cb(cb: types.CallbackQuery):
-    if not await botinfo_subscribed(cb.from_user.id):
-        await cb.answer()
-        await show_step(
-            cb,
-            f'{emoji("warn")} <b>Нужна подписка на новостной канал @botinfo</b>\n\n'
-            "Подпишись и нажми «Я подписался — проверить».",
-            botinfo_keyboard(),
-        )
-        return
+    # Проверку подписки на канал больше не требуем — тестовая выдаётся сразу.
     await _grant_test_sub(cb)
 
 
 @dp.callback_query(F.data == "check_botinfo_sub")
 async def check_botinfo_sub_cb(cb: types.CallbackQuery):
-    if not await botinfo_subscribed(cb.from_user.id):
-        await cb.answer("Подписка на @botinfo не найдена.", show_alert=True)
-        return
+    # Старая кнопка оставлена для совместимости: проверка больше не нужна.
     await _grant_test_sub(cb)
 
 
