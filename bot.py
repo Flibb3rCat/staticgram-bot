@@ -19,7 +19,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramRetryAfter
@@ -172,6 +172,14 @@ def publish_choice_keyboard(prefix: str) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+def exceptions_keyboard() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Без исключений", callback_data="exceptions_skip", icon_custom_emoji_id=config.EMOJI["allow"])
+    kb.button(text="Назад", callback_data="back_to_events", icon_custom_emoji_id=BACK_STICKER)
+    kb.adjust(1)
+    return kb.as_markup()
+
+
 def publish_delay_keyboard(prefix: str) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for label, minutes in (("1 мин", 1), ("5 мин", 5), ("10 мин", 10), ("30 мин", 30), ("60 мин", 60)):
@@ -254,12 +262,34 @@ def event_type_name(event_type: str) -> str:
     return "Подарок за актив в чате" if event_type == "gift" else "Перебитие"
 
 
+def should_notify_threshold(threshold: int, hold_seconds: int) -> bool:
+    """Порог показываем, если он меньше длительности; 1 минуту — и для ровно 60 секунд."""
+    return threshold < hold_seconds or (threshold == 60 and hold_seconds >= 60)
+
+
 def exceptions_prompt() -> str:
     return (
         f'{emoji("question")} <b>Исключения для ивента</b>\n\n'
         "Добавь по юзернейму через запятую, например: @example,@example,@example\n"
         "Или число ID пользователя. Кто сможет становиться лидером без подписки.\n\n"
-        "Оставь пустым, чтобы отключить исключения."
+        "Оставь пустым или нажми «Без исключений», чтобы отключить исключения."
+    )
+
+
+def publish_choice_view(data: dict):
+    """Текст и клавиатура шага «когда опубликовать» для любого типа ивента."""
+    if data.get("event_type") == "gift":
+        return (
+            f'{emoji("gift")} <b>Подарок за актив в чате</b>\n'
+            f"Шанс приза: <b>{data.get('chance') or 0:g}%</b>\n\n"
+            "Когда опубликовать ивент?",
+            publish_choice_keyboard("gift_publish"),
+        )
+    return (
+        f'{emoji("crown")} <b>Перебитие</b>\n'
+        f"Длительность: <b>{fmt_seconds(data['hold_seconds'])}</b>\n\n"
+        "Когда опубликовать ивент?",
+        publish_choice_keyboard("bump_publish"),
     )
 
 
@@ -1247,6 +1277,56 @@ async def start_private(message: types.Message):
     await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
+@dp.message(F.chat.type.in_({"group", "supergroup"}), CommandStart())
+async def start_group(message: types.Message):
+    """В группах /start открывает бота в личке, а не молчит."""
+    username = "besteventbot"
+    try:
+        me = await bot.get_me()
+        username = me.username or username
+    except Exception:
+        pass
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Открыть бота в личке", url=f"https://t.me/{username}?start=group",
+              icon_custom_emoji_id=config.EMOJI["allow"])
+    try:
+        await message.answer(
+            f'{emoji("gear")} Меню и управление ивентами — в личных сообщениях с ботом.',
+            reply_markup=kb.as_markup(),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        log.warning(f"group /start {message.chat.id}: {e}")
+
+
+@dp.message(Command("ping"))
+async def ping_cmd(message: types.Message):
+    """Показывает реальный пинг до Telegram API и задержку доставки update."""
+    started = time.perf_counter()
+    try:
+        await bot.get_me()
+    except Exception as e:
+        await message.answer(
+            f'{emoji("cross")} Не удалось измерить пинг: <code>{html.escape(str(e))}</code>',
+            parse_mode="HTML",
+        )
+        return
+    api_ms = (time.perf_counter() - started) * 1000
+    try:
+        update_ms = max(
+            0.0,
+            (datetime.datetime.now(datetime.timezone.utc) - message.date).total_seconds() * 1000,
+        )
+    except Exception:
+        update_ms = 0.0
+    await message.answer(
+        f'{emoji("star")} <b>Понг!</b>\n'
+        f"Пинг Telegram API: <b>{api_ms:.0f} мс</b>\n"
+        f"Доставка сообщения: <b>{update_ms:.0f} мс</b>",
+        parse_mode="HTML",
+    )
+
+
 async def botinfo_subscribed(user_id: int) -> bool:
     try:
         member = await bot.get_chat_member(BOTINFO_CHANNEL, user_id)
@@ -1477,7 +1557,7 @@ async def process_gift_text(message: types.Message, state: FSMContext):
         f'{emoji("gift")} <b>Подарок за актив в чате</b>\n'
         f"Шанс приза: <b>{gift_data.get('chance') or 0:g}%</b>\n\n"
         f"{exceptions_prompt()}",
-        reply_markup=back_keyboard("back_to_events"),
+        reply_markup=exceptions_keyboard(),
         parse_mode="HTML",
     )
 
@@ -1490,22 +1570,21 @@ async def process_exceptions(message: types.Message, state: FSMContext):
     allowed = parse_allowed_users(message.text)
     await state.update_data(allowed_users=allowed)
     await state.set_state(EventForm.choosing_publish)
-    if data.get("event_type") == "gift":
-        await message.answer(
-            f'{emoji("gift")} <b>Подарок за актив в чате</b>\n'
-            f"Шанс приза: <b>{data.get('chance') or 0:g}%</b>\n\n"
-            "Когда опубликовать ивент?",
-            reply_markup=publish_choice_keyboard("gift_publish"),
-            parse_mode="HTML",
-        )
+    text, markup = publish_choice_view(data)
+    await message.answer(text, reply_markup=markup, parse_mode="HTML")
+
+
+@dp.callback_query(EventForm.entering_exceptions, F.data == "exceptions_skip")
+async def exceptions_skip_cb(cb: types.CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
+        await cb.answer("У вас нет подписки!", show_alert=True)
         return
-    await message.answer(
-        f'{emoji("crown")} <b>Перебитие</b>\n'
-        f"Длительность: <b>{fmt_seconds(data['hold_seconds'])}</b>\n\n"
-        "Когда опубликовать ивент?",
-        reply_markup=publish_choice_keyboard("bump_publish"),
-        parse_mode="HTML",
-    )
+    await cb.answer()
+    data = await state.get_data()
+    await state.update_data(allowed_users=[])
+    await state.set_state(EventForm.choosing_publish)
+    text, markup = publish_choice_view(data)
+    await show_step(cb, text, markup)
 
 
 @dp.callback_query(F.data == "gift_publish:now")
@@ -1748,7 +1827,7 @@ async def finalize_event(message: types.Message, state: FSMContext):
         f'{emoji("crown")} <b>Перебитие</b>\n'
         f"Длительность: <b>{fmt_seconds(data['hold_seconds'])}</b>\n\n"
         f"{exceptions_prompt()}",
-        reply_markup=back_keyboard("back_to_events"),
+        reply_markup=exceptions_keyboard(),
         parse_mode="HTML",
     )
 
@@ -2203,7 +2282,9 @@ async def timer_loop():
                 notified = set(ev["notified"])
 
                 for t in config.THRESHOLDS:
-                    if t < ev["hold_seconds"] and 0 < left <= t and t not in notified:
+                    # 60 секунд показываем даже для ивента ровно на минуту,
+                    # а 10/9/8/7/6 больше не спамим: отсчёт идёт 5,4,3,2,1.
+                    if should_notify_threshold(t, ev["hold_seconds"]) and 0 < left <= t and t not in notified:
                         db.mark_notified(ev["chat_id"], t, event_id=ev["id"])
                         icon = emoji("warn") if t >= 30 else emoji("gem")
                         time_text = f"{t // 60} мин" if t % 60 == 0 else f"{t} сек"

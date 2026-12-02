@@ -12,6 +12,9 @@
 - Репозиторий: `https://github.com/Flibb3rCat/staticgram-bot` (публичный; секретов в файлах нет).
 - Workflow `.github/workflows/bot.yml`: запуск по `workflow_dispatch`, `concurrency` не допускает параллельных копий.
 - Каждый запуск работает ~270 секунд (`BOT_RUN_SECONDS`), затем корректно останавливает polling.
+- В конце успешного запуска workflow сам ставит следующий (`Queue next run`), поэтому паузы между окнами минимальны. Supabase Cron остаётся страховкой.
+- **Если бот перестал отвечать на `/start`:** проверьте `gh run list`; если новых запусков нет — обновите токен диспетчера: `.\venv\Scripts\python.exe update_dispatch_token.py`.
+- Перед сменой хостинга сделайте бэкап базы: `.\venv\Scripts\python.exe backup_db.py` (файл появится в `backups/`, в git не попадает).
 - **Supabase Cron (`pg_cron` + `pg_net` + `http`) каждую минуту проверяет GitHub API и запускает workflow, только если активных раннов нет.** Проверено: задание `staticgram-bot-dispatch` активно (`* * * * *`), dispatch возвращает HTTP 204, ранны зелёные, очереди не накапливаются.
 - Встроенный `on.schedule` в workflow оставлен как запасной, но GitHub не доставлял эти события вовремя — основным считается Supabase Cron.
 - Render не используется: при создании Blueprint он запросил привязку карты/верификацию личности.

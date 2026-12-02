@@ -5,6 +5,11 @@ on:
     - cron: '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
   workflow_dispatch:
 
+# Нужно, чтобы бот сам ставил следующий запуск и не ждал внешний cron.
+permissions:
+  actions: write
+  contents: read
+
 # Не допускаем параллельных запусков бота.
 concurrency:
   group: staticgram-bot
@@ -36,3 +41,16 @@ jobs:
           BOT_RUN_SECONDS: '270'
           PYTHONUNBUFFERED: '1'
         run: python bot.py
+
+      # Бот работает окнами по ~4.5 минуты. Ставим следующий запуск сразу,
+      # чтобы между окнами не было пауз в ответах на /start.
+      - name: Queue next run
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3; do
+            gh workflow run bot.yml --ref main && exit 0
+            sleep 5
+          done
+          echo "Не удалось поставить следующий запуск — сработает Supabase cron"
