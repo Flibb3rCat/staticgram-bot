@@ -1,4 +1,6 @@
 # config.py
+import os
+
 OWNER_ID = 1780243553
 API_BASE = "https://api.staticgram.top/bot{token}/{method}"
 
@@ -16,7 +18,14 @@ EMOJI = {
     "admin":   "7081390197753348488",
 }
 
+# ID кастомных эмодзи из TGP (используются для отправки стикеров).
 SUB_EXPIRY_STICKER = "2118692959094759703"
+FREEZE_STICKER = "990802966429491733"
+WASSUP_STICKER = "3367605608968383893"  # 👻 — стикер на wassup
+ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+WASSUP_STICKER_PATH = os.path.join(ASSETS_DIR, "wassup.tgs")
+FREEZE_STICKER_PATH = os.path.join(ASSETS_DIR, "snowflake.tgs")
+SUB_EXPIRY_STICKER_PATH = os.path.join(ASSETS_DIR, "sub_expiry.tgs")
 
 THRESHOLDS = [240, 180, 120, 60, 30, 5, 4, 3, 2, 1]
 

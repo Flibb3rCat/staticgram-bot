@@ -24,7 +24,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import ErrorEvent, InlineKeyboardMarkup, LabeledPrice, PreCheckoutQuery
+from aiogram.types import ErrorEvent, FSInputFile, InlineKeyboardMarkup, LabeledPrice, PreCheckoutQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import config
@@ -66,6 +66,7 @@ class AdminForm(StatesGroup):
     waiting_change_days = State()
     waiting_admin_target = State()
     waiting_broadcast = State()
+    waiting_refresh_test = State()
 
 
 class SubForm(StatesGroup):
@@ -75,6 +76,13 @@ class SubForm(StatesGroup):
 MAIN_STICKER = "1846679573179567284"
 BACK_STICKER = "425584634348836108"
 BOTINFO_CHANNEL = "@botinfo"
+
+# Повторный /start в личке в пределах этого времени не спамит меню.
+START_COOLDOWN_SECONDS = 10
+_last_start_at = {}
+AUTO_ACCEPT_ON = "+автопринятие"
+AUTO_ACCEPT_OFF = "-автопринятие"
+WASSUP_WORDS = {"wassup", "вассап", "васап", "wasap", "wasup", "вацап"}
 
 EVENT_BAN_TEXT = (
     "Ошибка создания ивента\n"
@@ -96,7 +104,7 @@ def is_admin(user_id: int) -> bool:
 def mention(user: types.User) -> str:
     if user.username:
         return f"@{user.username}"
-    return f'<a href="tg://user?id={user.id}">{user.first_name}</a>'
+    return f'<a href="tg://user?id={user.id}">{html.escape(user.first_name or str(user.id))}</a>'
 
 
 def emoji(key: str) -> str:
@@ -122,15 +130,42 @@ def has_active_sub(user_id: int) -> bool:
     sub = db.get_subscription(user_id)
     if not sub:
         return False
-    exp_date = db.parse_expiry(sub[2])
-    if not exp_date:
-        return False
-    return datetime.datetime.now() <= exp_date
+    return db.subscription_is_active(sub[2])
 
 
 def ever_had_sub(user_id: int) -> bool:
     sub = db.get_subscription(user_id)
     return sub is not None
+
+
+async def send_sticker_asset(chat_id: int, path: str, fallback_emoji_id: str = "",
+                             fallback_text: str = "❄️") -> bool:
+    """Отправляет локальный .tgs как стикер; если файла нет — шлёт эмодзи."""
+    try:
+        await bot.send_sticker(chat_id, sticker=FSInputFile(path))
+        return True
+    except Exception as e:
+        log.warning(f"sticker asset {path}: {e}")
+    if fallback_emoji_id:
+        try:
+            await bot.send_message(
+                chat_id,
+                f'<tg-emoji emoji-id="{fallback_emoji_id}">{fallback_text}</tg-emoji>',
+                parse_mode="HTML",
+            )
+            return True
+        except Exception as e:
+            log.warning(f"sticker fallback {fallback_emoji_id}: {e}")
+    return False
+
+
+async def answer_sticker_asset(message: types.Message, path: str) -> bool:
+    try:
+        await message.answer_sticker(FSInputFile(path))
+        return True
+    except Exception as e:
+        log.warning(f"answer sticker asset {path}: {e}")
+        return False
 
 
 def back_keyboard(callback_data: str = "back_to_main", text: str = "Назад") -> InlineKeyboardMarkup:
@@ -457,11 +492,14 @@ async def groups_keyboard(user_id: int) -> InlineKeyboardMarkup:
 def admin_panel_keyboard(owner: bool) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="Выдать подписку", callback_data="admin_add")
+    kb.button(text="Обновить тестовую подписку", callback_data="admin_refresh_test")
     kb.button(text="Забрать подписку", callback_data="admin_remove")
     kb.button(text="Забрать подписку у всех", callback_data="admin_remove_all")
-    kb.button(text="Заморозить все подписки", callback_data="admin_freeze_all")
+    if db.subscriptions_frozen():
+        kb.button(text="Разморозить все подписки", callback_data="admin_unfreeze_all", icon_custom_emoji_id=config.EMOJI["allow"])
+    else:
+        kb.button(text="Заморозить все подписки", callback_data="admin_freeze_all", icon_custom_emoji_id=config.EMOJI["bell"])
     kb.button(text="Изменить время подписки", callback_data="admin_changesub")
-    kb.button(text="Список пользователей", callback_data="admin_list")
     kb.button(text="Обновить бесплатную всем", callback_data="admin_free_all")
     kb.button(text="Уведомление всем", callback_data="admin_broadcast")
     kb.button(text="Запретить ивенты", callback_data="admin_ban_events", icon_custom_emoji_id=config.EMOJI["cross"])
@@ -488,6 +526,70 @@ async def set_logs_cmd(message: types.Message):
         return
     db.set_setting("log_chat_id", str(message.chat.id))
     await message.answer("✅ Эта группа назначена для логов!")
+
+
+async def is_chat_admin(chat_id: int, user_id: int) -> bool:
+    if is_admin(user_id):
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+        return member.status in ("administrator", "creator", "owner")
+    except Exception as e:
+        log.warning(f"chat admin check {chat_id}/{user_id}: {e}")
+        return False
+
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}), Command("stopevent"))
+async def stopevent_cmd(message: types.Message):
+    """Останавливает активные ивенты в чате и пишет, кто это сделал."""
+    events = db.get_active_events_for_chat(message.chat.id)
+    if not events:
+        await message.answer("Активных ивентов в этом чате нет.")
+        return
+
+    allowed = [ev for ev in events if can_manage_event(message.from_user.id, ev)]
+    if not allowed:
+        await message.answer("❌ Останавливать ивент может только владелец, админ или создатель ивента.")
+        return
+
+    for ev in allowed:
+        db.deactivate_event(message.chat.id, event_id=ev["id"])
+
+    kinds = ", ".join(event_type_name(ev["event_type"]) for ev in allowed)
+    await message.answer(
+        f"🛑 <b>Ивент остановлен</b>\n"
+        f"Тип: {kinds}\n"
+        f"Остановил: {mention(message.from_user)}",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(
+    F.chat.type.in_({"group", "supergroup"}),
+    F.text.lower().in_({AUTO_ACCEPT_ON, AUTO_ACCEPT_OFF}),
+)
+async def auto_accept_toggle(message: types.Message):
+    if not await is_chat_admin(message.chat.id, message.from_user.id):
+        await message.answer("❌ Включать и выключать автопринятие может только админ чата.")
+        return
+
+    enabled = message.text.strip().lower() == AUTO_ACCEPT_ON
+    db.set_setting(f"auto_accept:{message.chat.id}", "1" if enabled else "0")
+    if enabled:
+        await message.answer("✅ Автопринятие включено: новые заявки на вступление будут приниматься автоматически.")
+    else:
+        await message.answer("⛔ Автопринятие выключено: заявки снова нужно принимать вручную.")
+
+
+@dp.chat_join_request()
+async def auto_accept_join_request(request: types.ChatJoinRequest):
+    if db.get_setting(f"auto_accept:{request.chat.id}") != "1":
+        return
+    try:
+        await bot.approve_chat_join_request(request.chat.id, request.from_user.id)
+        log.info("Автопринятие заявки %s в %s", request.from_user.id, request.chat.id)
+    except Exception as e:
+        log.warning(f"auto approve join {request.chat.id}/{request.from_user.id}: {e}")
 
 
 @dp.callback_query(F.data.startswith("rollback_sub:"))
@@ -623,6 +725,56 @@ async def admin_by_cb(cb: types.CallbackQuery, state: FSMContext):
     await show_step(cb, prompt, back_keyboard("admin_panel"))
 
 
+@dp.callback_query(F.data == "admin_refresh_test")
+async def admin_refresh_test_cb(cb: types.CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+    await state.clear()
+    await state.set_state(AdminForm.waiting_refresh_test)
+    await show_step(
+        cb,
+        "🧪 <b>Обновить тестовую подписку</b>\n\n"
+        "Введи юзернейм (например, @username) или ID пользователя.\n"
+        "Тестовая подписка будет выдана заново на 1 день.",
+        back_keyboard("admin_panel"),
+    )
+
+
+@dp.message(AdminForm.waiting_refresh_test, F.text)
+async def admin_refresh_test_target(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    found = await find_subscription_target(message.text)
+    if not found:
+        await message.answer(
+            "❌ Пользователь не найден в базе бота.\n"
+            "Попроси его сначала написать боту /start, затем повтори.",
+            reply_markup=back_keyboard("admin_panel"),
+        )
+        return
+    uid, uname, _old_exp = found
+    await state.clear()
+    new_exp = db.expiry_after_days(1)
+    db.set_subscription(uid, uname, new_exp, "Тестовая")
+    safe = html.escape(str(uname or uid))
+    try:
+        await bot.send_message(
+            uid,
+            f"🧪 <b>Тестовая подписка обновлена</b>\n"
+            f"Она снова действует 1 день — до <b>{db.display_expiry(new_exp)}</b>.",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        log.warning(f"refresh test notify {uid}: {e}")
+    await message.answer(
+        f"✅ Тестовая подписка для <b>{safe}</b> (ID: <code>{uid}</code>) "
+        f"обновлена до <b>{db.display_expiry(new_exp)}</b>.",
+        parse_mode="HTML", reply_markup=back_keyboard("admin_panel"),
+    )
+
+
 @dp.message(AdminForm.waiting_username_add, F.text)
 async def process_add_username(message: types.Message, state: FSMContext):
     if not is_admin(message.from_user.id): return
@@ -662,13 +814,17 @@ async def process_sub_days(cb: types.CallbackQuery, state: FSMContext):
 
     new_exp = db.expiry_after_days(days)
     db.set_subscription(user_id, username, new_exp, "Premium")
+    forever = db.is_forever(new_exp)
+    until_text = "навсегда" if forever else f"до {db.display_expiry(new_exp)}"
+    period_text = "навсегда" if forever else f"на {days} дней"
 
     log_id = db.get_setting("log_chat_id")
     if log_id:
         try:
             await bot.send_message(
                 int(log_id),
-                f"👑 Админ выдал подписку <b>{html.escape(username)}</b> (ID: {user_id}) на {days} дней.\nДо: {new_exp}",
+                f"👑 Админ выдал подписку <b>{html.escape(username)}</b> (ID: {user_id}) "
+                f"{period_text}.\nДо: {db.display_expiry(new_exp)}",
                 parse_mode="HTML",
                 reply_markup=rollback_keyboard(user_id, new_exp),
             )
@@ -676,7 +832,7 @@ async def process_sub_days(cb: types.CallbackQuery, state: FSMContext):
             pass
 
     await cb.message.edit_text(
-        f"✅ Подписка для <b>{username}</b> (ID: <code>{user_id}</code>) выдана до {new_exp}!",
+        f"✅ Подписка для <b>{username}</b> (ID: <code>{user_id}</code>) выдана {until_text}!",
         parse_mode="HTML", reply_markup=back_keyboard("admin_panel"),
     )
 
@@ -732,18 +888,8 @@ async def admin_remove_no_cb(cb: types.CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "admin_list")
 async def admin_list_cb(cb: types.CallbackQuery):
-    if not is_admin(cb.from_user.id): return
-    await cb.answer()
-    subs = db.get_all_subscriptions()
-    if not subs:
-        return await cb.message.answer("Список пуст.", reply_markup=back_keyboard("admin_panel"))
-    text = "📋 <b>Список подписок:</b>\n\n"
-    for uid, uname, exp, status in subs:
-        uname = uname or "без имени"
-        safe = html.escape(uname)
-        label = f"@{safe}" if re.fullmatch(r"[A-Za-z0-9_]{4,32}", uname) else safe
-        text += f"{label} (ID: {uid}) — до {exp} [{status}]\n"
-    await cb.message.answer(text, parse_mode="HTML", reply_markup=back_keyboard("admin_panel"))
+    # Старая кнопка из прошлых сообщений: список пользователей теперь в статистике.
+    await stats_users_cb(cb)
 
 
 def display_label(username, user_id=None) -> str:
@@ -764,72 +910,192 @@ async def admin_stats_cb(cb: types.CallbackQuery):
         await cb.answer("У вас нет прав!", show_alert=True)
         return
     await cb.answer()
+    await show_step(cb, stats_main_text(), stats_menu_keyboard(), parse_mode="HTML")
 
+
+@dp.callback_query(F.data == "back_to_stats")
+async def back_to_stats_cb(cb: types.CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+    await show_step(cb, stats_main_text(), stats_menu_keyboard(), parse_mode="HTML")
+
+
+def sub_kind(status: str) -> str:
+    value = (status or "").strip().lower()
+    if "тест" in value or value in {"test", "trial"}:
+        return "test"
+    return "premium"
+
+
+def sub_until(expires_at: str) -> str:
+    return "Бесконечно" if db.is_forever(expires_at) else db.display_expiry(expires_at)
+
+
+def sub_line(uid, uname, exp, status) -> str:
+    return (
+        f"• {display_label(uname, uid)} (ID <code>{uid}</code>) — "
+        f"{sub_until(exp)} · {html.escape(str(status or '—'))}"
+    )
+
+
+def stats_main_text() -> str:
     now = datetime.datetime.now()
     subs = db.get_all_subscriptions()
-    lines = [
-        "📊 Статистика StaticGram",
-        "",
-        f"👥 Пользователей в базе: {len(db.get_all_bot_users())}",
-        f"🛡️ Админов: {len(db.get_admins())}",
-        f"💬 Групп с ботом: {len(db.get_known_groups())}",
-        f"💎 Подписок в базе: {len(subs)}",
-        f"⚙️ Текущих/запланированных ивентов: {len(db.get_user_events(0, include_all=True))}",
-    ]
-
+    premium = sum(1 for s in subs if sub_kind(s[3]) == "premium")
+    tests = sum(1 for s in subs if sub_kind(s[3]) == "test")
+    forever = sum(1 for s in subs if db.is_forever(s[2]))
     active = 0
-    forever = 0
-    for uid, uname, exp, _status in subs:
+    for _uid, _uname, exp, _status in subs:
         if db.is_forever(exp):
-            forever += 1
-            label = "∞"
-        else:
-            parsed = db.parse_expiry(exp)
-            if parsed and parsed > now:
-                active += 1
-                label = f"{math.ceil((parsed - now).total_seconds() / 86400)} дн."
-            else:
-                label = "истекла"
-        lines.append(f"• {display_label(uname, uid)} (ID {uid}) — {label}; до {db.display_expiry(exp)}")
-    lines.append(f"✅ Активных срочных подписок: {active}")
-    lines.append(f"♾️ Бесконечных подписок: {forever}")
-
+            active += 1
+            continue
+        parsed = db.parse_expiry(exp)
+        if parsed and parsed > now:
+            active += 1
+    frozen = db.subscriptions_frozen()
     stats = db.get_payment_stats()
-    lines.extend([
+    lines = [
+        "📊 <b>Статистика StaticGram</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"👥 Пользователей в базе: <b>{len(db.get_all_bot_users())}</b>",
+        f"🛡️ Админов: <b>{len(db.get_admins())}</b>",
+        f"💬 Групп с ботом: <b>{len(db.get_known_groups())}</b>",
+        f"⚙️ Активных/запланированных ивентов: <b>{len(db.get_user_events(0, include_all=True))}</b>",
         "",
-        "💰 Оплаты",
-        "Считаются оплаты после включения учёта статистики.",
-        f"⭐ Всего получено звёзд: {stats['stars']}",
-        f"⭐ За подписки: {stats['sub_stars']}",
-        f"🛒 Покупок подписки: {stats['sub_payments']}",
-        f"Всего успешных оплат: {stats['payments']}",
-    ])
+        "💎 <b>Подписки</b>",
+        f"• Всего: <b>{len(subs)}</b>",
+        f"• Премиум: <b>{premium}</b>",
+        f"• Тестовые: <b>{tests}</b>",
+        f"• Бессрочные: <b>{forever}</b>",
+        f"• Сейчас активны: <b>{active}</b>",
+        f"• Заморозка: <b>{'включена ❄️' if frozen else 'выключена'}</b>",
+        "",
+        "💰 <b>Оплаты</b>",
+        f"• Всего звёзд: <b>{stats['stars']}</b>",
+        f"• За подписки: <b>{stats['sub_stars']}</b>",
+        f"• Покупок: <b>{stats['sub_payments']}</b>",
+    ]
+    return "\n".join(lines)
 
+
+def stats_menu_keyboard() -> InlineKeyboardMarkup:
+    subs = db.get_all_subscriptions()
+    premium = sum(1 for s in subs if sub_kind(s[3]) == "premium")
+    tests = sum(1 for s in subs if sub_kind(s[3]) == "test")
+    groups = len(db.get_known_groups())
+    users = len(db.get_all_bot_users())
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"💎 Премиум подписки ({premium})", callback_data="stats_subs:premium")
+    kb.button(text=f"🧪 Тестовые подписки ({tests})", callback_data="stats_subs:test")
+    kb.button(text=f"🎁 Выданные подписки ({len(subs)})", callback_data="stats_subs:issued")
+    kb.button(text=f"👥 Пользователи ({users})", callback_data="stats_users")
+    kb.button(text=f"💬 Группы с ботом ({groups})", callback_data="stats_groups")
+    kb.button(text="💰 Оплаты подробно", callback_data="stats_payments")
+    kb.button(text="Назад", callback_data="admin_panel", icon_custom_emoji_id=BACK_STICKER)
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+@dp.callback_query(F.data.startswith("stats_subs:"))
+async def stats_subs_cb(cb: types.CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    kind = cb.data.split(":", 1)[1]
+    await cb.answer()
+
+    subs = db.get_all_subscriptions()
+    if kind == "premium":
+        title = "💎 <b>Премиум подписки</b>"
+        rows = [s for s in subs if sub_kind(s[3]) == "premium"]
+    elif kind == "test":
+        title = "🧪 <b>Тестовые подписки</b>"
+        rows = [s for s in subs if sub_kind(s[3]) == "test"]
+    else:
+        title = "🎁 <b>Выданные подписки</b>"
+        rows = list(subs)
+
+    rows.sort(key=lambda r: (r[1] or str(r[0])).lower())
+    lines = [title, f"Всего: <b>{len(rows)}</b>", "━━━━━━━━━━━━━━━━━━"]
+    if not rows:
+        lines.append("Список пуст.")
+    else:
+        lines.extend(sub_line(*row) for row in rows)
+    await show_step(cb, trim_text("\n".join(lines)), back_keyboard("back_to_stats"), parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "stats_users")
+async def stats_users_cb(cb: types.CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+    users = db.get_all_bot_users()
+    lines = ["👥 <b>Пользователи бота</b>", f"Всего: <b>{len(users)}</b>", "━━━━━━━━━━━━━━━━━━"]
+    if not users:
+        lines.append("Список пуст.")
+    else:
+        for uid, uname in users:
+            lines.append(f"• {display_label(uname, uid)} (ID <code>{uid}</code>)")
+    await show_step(cb, trim_text("\n".join(lines)), back_keyboard("back_to_stats"), parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "stats_groups")
+async def stats_groups_cb(cb: types.CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+    groups = db.get_known_groups()
+    lines = ["💬 <b>Группы с ботом</b>", f"Всего: <b>{len(groups)}</b>", "━━━━━━━━━━━━━━━━━━"]
+    if not groups:
+        lines.append("Список пуст.")
+    else:
+        for chat_id, title in sorted(groups, key=lambda g: (g[1] or "").lower()):
+            lines.append(f"• {html.escape(str(title or 'без названия'))} — <code>{chat_id}</code>")
+    await show_step(cb, trim_text("\n".join(lines)), back_keyboard("back_to_stats"), parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "stats_payments")
+async def stats_payments_cb(cb: types.CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+    stats = db.get_payment_stats()
+    lines = [
+        "💰 <b>Оплаты</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"⭐ Всего звёзд: <b>{stats['stars']}</b>",
+        f"⭐ За подписки: <b>{stats['sub_stars']}</b>",
+        f"🛒 Покупок подписки: <b>{stats['sub_payments']}</b>",
+        f"✅ Успешных оплат всего: <b>{stats['payments']}</b>",
+        "",
+        "👤 <b>Кто платил</b>",
+    ]
     payers = db.get_payer_stats()
-    lines.append("")
-    lines.append("Кто платил (по звёздам):")
     if payers:
         for payer_id, uname, count, stars, days in payers:
             lines.append(
-                f"• {display_label(uname, payer_id)} (ID {payer_id}) — "
+                f"• {display_label(uname, payer_id)} (ID <code>{payer_id}</code>) — "
                 f"{int(stars)}⭐, оплат {int(count)}, куплено {int(days)} дн."
             )
     else:
         lines.append("• Оплат пока нет.")
 
+    lines.extend(["", "🎁 <b>Кому куплены подписки</b>"])
     recipients = db.get_recipient_purchase_days()
-    lines.append("")
-    lines.append("Кому куплены подписки:")
     if recipients:
         for rid, uname, days, count in recipients:
             lines.append(
-                f"• {display_label(uname, rid)} (ID {rid}) — "
+                f"• {display_label(uname, rid)} (ID <code>{rid}</code>) — "
                 f"{int(days)} дн., покупок {int(count)}"
             )
     else:
         lines.append("• Покупок пока нет.")
-
-    await show_step(cb, trim_text("\n".join(lines)), back_keyboard("admin_panel"), parse_mode=None)
+    await show_step(cb, trim_text("\n".join(lines)), back_keyboard("back_to_stats"), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "admin_all_events")
@@ -888,21 +1154,71 @@ async def admin_remove_all_confirm_cb(cb: types.CallbackQuery, state: FSMContext
     )
 
 
+async def notify_subscriptions_frozen():
+    """Стикер-снежинка + понятное сообщение каждому, у кого есть подписка."""
+    subs = db.get_all_subscriptions()
+    text = (
+        "❄️ <b>Все подписки заморожены</b>\n\n"
+        "Срок действия не уменьшается, пока заморозка включена. "
+        "После разморозки время продолжит идти с того же места."
+    )
+    for uid, _uname, _exp, _status in subs:
+        # Стикер-снежинка TGP (990802966429491733): отправляем локальный .tgs, потом по ID.
+        sent = False
+        try:
+            await bot.send_sticker(uid, sticker=FSInputFile(config.FREEZE_STICKER_PATH))
+            sent = True
+        except Exception as e:
+            log.warning(f"freeze local sticker {uid}: {e}")
+        if not sent:
+            try:
+                await bot.send_sticker(uid, sticker=config.FREEZE_STICKER)
+            except Exception as e:
+                log.warning(f"freeze sticker {uid}: {e}")
+        try:
+            await bot.send_message(uid, text, parse_mode="HTML")
+        except Exception as e:
+            log.warning(f"freeze message {uid}: {e}")
+
+
 @dp.callback_query(F.data == "admin_freeze_all")
 async def admin_freeze_all_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
         await cb.answer("У вас нет прав!", show_alert=True)
         return
     await cb.answer()
+    if db.subscriptions_frozen():
+        await show_step(
+            cb,
+            "❄️ Подписки уже заморожены. Сроки не уменьшаются.",
+            back_keyboard("admin_panel"),
+        )
+        return
 
-    subs = db.get_all_subscriptions()
-    frozen_until = db.expiry_after_days(36500)
-    for uid, uname, exp, status in subs:
-        db.set_subscription(uid, uname, frozen_until, status or "Premium")
-
+    count = db.freeze_all_subscriptions()
+    await notify_subscriptions_frozen()
     await show_step(
         cb,
-        f"❄️ Подписки заморожены: <b>{len(subs)}</b>.\n\nДо <b>{db.display_expiry(frozen_until)}</b> они не истекают.",
+        f"❄️ Подписки заморожены: <b>{count}</b>\n\n"
+        "Все сроки остановлены. Всем подписчикам отправлено уведомление со снежинкой.",
+        back_keyboard("admin_panel"),
+    )
+
+
+@dp.callback_query(F.data == "admin_unfreeze_all")
+async def admin_unfreeze_all_cb(cb: types.CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+    if not db.subscriptions_frozen():
+        await show_step(cb, "Подписки и так не заморожены.", back_keyboard("admin_panel"))
+        return
+    count = db.unfreeze_all_subscriptions()
+    await show_step(
+        cb,
+        f"✅ <b>Подписки разморожены: {count}</b>\n\n"
+        "К каждому сроку добавлено время заморозки — ничего не потеряно.",
         back_keyboard("admin_panel"),
     )
 
@@ -1188,10 +1504,17 @@ async def process_successful_payment(message: types.Message):
             payer_id, payer_name, user_id, username,
             days, amount, "sub", payload,
         )
+        forever = db.is_forever(new_exp)
+        tariff_text = "навсегда" if forever else f"{days} дней"
+        activation_text = (
+            "Подписка активирована <b>навсегда</b>."
+            if forever else
+            f"Подписка активирована до <b>{db.display_expiry(new_exp)}</b>."
+        )
 
         await message.answer(
             f"✅ <b>Спасибо за покупку!</b>\n"
-            f"Подписка активирована до <b>{db.display_expiry(new_exp)}</b>.{recipient_note}\n"
+            f"{activation_text}{recipient_note}\n"
             f"Теперь вы можете создавать ивенты!",
             parse_mode="HTML"
         )
@@ -1204,7 +1527,7 @@ async def process_successful_payment(message: types.Message):
                     f"💰 <b>Новая покупка!</b>\n"
                     f"👤 Получатель: @{html.escape(username)} (ID: {user_id})\n"
                     f"💳 Оплатил: @{html.escape(payer_name)} (ID: {payer_id})\n"
-                    f"📅 Тариф: {days} дней\n"
+                    f"📅 Тариф: {tariff_text}\n"
                     f"⭐ Сумма: {amount} звёзд",
                     parse_mode="HTML",
                     reply_markup=rollback_keyboard(user_id, new_exp),
@@ -1260,6 +1583,10 @@ def main_menu(user_id: int, username: str):
 
     if is_owner(user_id):
         text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} у тебя осталось: Бесконечно (Owner)'
+    elif db.is_forever(access.get("expires_at")):
+        text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} у тебя осталось: Бесконечно'
+    elif access.get("frozen"):
+        text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} твоя подписка заморожена ❄️'
     else:
         parsed = db.parse_expiry(access["expires_at"])
         hours_total = math.ceil((parsed - datetime.datetime.now()).total_seconds() / 3600) if parsed else 0
@@ -1272,32 +1599,57 @@ def main_menu(user_id: int, username: str):
 @dp.message(F.chat.type == "private", CommandStart())
 async def start_private(message: types.Message):
     user_id = message.from_user.id
+    now = time.monotonic()
+    if now - _last_start_at.get(user_id, 0.0) < START_COOLDOWN_SECONDS:
+        return
+    _last_start_at[user_id] = now
     username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
     db.register_user(user_id, message.from_user.username or message.from_user.first_name)
     text, markup = main_menu(user_id, username)
     await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
-@dp.message(F.chat.type.in_({"group", "supergroup"}), CommandStart())
-async def start_group(message: types.Message):
-    """В группах /start открывает бота в личке, а не молчит."""
-    username = "besteventbot"
+def _norm_wassup(text: str) -> str:
+    """Нормализуем: регистр, лишние пробелы, пунктуация по краям."""
+    value = re.sub(r"\s+", " ", (text or "").strip().lower())
+    return value.strip(".,!?…\"'()[]{}:;").strip()
+
+
+WASSUP_RE = re.compile(r"\b(wassup|вассап|васап|wasap|wasup|вацап)\b", re.IGNORECASE)
+
+
+def is_wassup_message(message: types.Message) -> bool:
+    text = message.text or ""
+    return bool(_norm_wassup(text) in WASSUP_WORDS or WASSUP_RE.search(text))
+
+
+@dp.message(is_wassup_message)
+async def wassup_sticker(message: types.Message):
+    """На «васап»/wassup и похожие — только стикер (ID 3367605608968383893), без текста. Работает в личке и в группах."""
+    chat_id = message.chat.id
+    sent = False
+    # 1) Локальный файл самого стикера 3367605608968383893 (.tgs) — надёжнее всего для sendSticker.
     try:
-        me = await bot.get_me()
-        username = me.username or username
-    except Exception:
-        pass
-    kb = InlineKeyboardBuilder()
-    kb.button(text="Открыть бота в личке", url=f"https://t.me/{username}?start=group",
-              icon_custom_emoji_id=config.EMOJI["allow"])
-    try:
-        await message.answer(
-            f'{emoji("gear")} Меню и управление ивентами — в личных сообщениях с ботом.',
-            reply_markup=kb.as_markup(),
-            parse_mode="HTML",
-        )
+        await message.answer_sticker(sticker=FSInputFile(config.WASSUP_STICKER_PATH))
+        sent = True
     except Exception as e:
-        log.warning(f"group /start {message.chat.id}: {e}")
+        log.warning(f"wassup local sticker {chat_id}: {e}")
+    # 2) Если файла нет — пробуем по ID стикера.
+    if not sent:
+        try:
+            await message.answer_sticker(sticker=config.WASSUP_STICKER)
+            sent = True
+        except Exception as e:
+            log.warning(f"wassup sticker id {chat_id}: {e}")
+    # 3) Если sendSticker не сработал — хотя бы покажем тот же TGP-стикер как эмодзи, но без лишнего текста.
+    if not sent:
+        try:
+            await message.answer(
+                f'<tg-emoji emoji-id="{config.WASSUP_STICKER}">👻</tg-emoji>',
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            log.warning(f"wassup emoji fallback {chat_id}: {e}")
 
 
 @dp.message(Command("ping"))
@@ -1418,20 +1770,29 @@ async def sub_target_username(message: types.Message, state: FSMContext):
 async def my_sub_cb(cb: types.CallbackQuery):
     user_id = cb.from_user.id
     sub = db.get_subscription(user_id)
-    
+    if not sub and is_owner(user_id):
+        db.ensure_owner_subscription(user_id)
+        sub = db.get_subscription(user_id)
+
     if not is_admin(user_id) and (not sub or not has_active_sub(user_id)):
+        await cb.answer("У вас нет активной подписки!", show_alert=True)
+        return
+    if not sub:
         await cb.answer("У вас нет активной подписки!", show_alert=True)
         return
         
     days, hours = db.get_subscription_time_left(user_id)
-    exp_date = db.display_expiry(sub[2])
+    exp_date = sub_until(sub[2])
     sub_type = sub[3]
-    
-    if is_owner(user_id):
-        sub_type = "Owner"
+    frozen = db.subscriptions_frozen()
+
+    if is_owner(user_id) or db.is_forever(sub[2]):
+        sub_type = "Owner" if is_owner(user_id) else sub_type
         exp_date = "Бесконечно"
         days = "∞"
         hours = ""
+    elif frozen:
+        exp_date = f"заморожена (после разморозки — {exp_date})"
 
     await cb.answer(
         f"💎 Ваша подписка\n"
@@ -1898,7 +2259,7 @@ async def noop_cb(cb: types.CallbackQuery):
 async def my_events_cb(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
     await state.clear()
-    events = db.get_user_events(cb.from_user.id, include_all=is_admin(cb.from_user.id))
+    events = db.get_user_events(cb.from_user.id, include_all=False)
     kb = InlineKeyboardBuilder()
     if not events:
         text = f'{emoji("gear")} <b>Мои ивенты</b>\n\nАктивных и запланированных ивентов нет.'
@@ -2090,6 +2451,9 @@ async def on_group_message(message: types.Message):
         text_lower = message.text.lower()
         if any(word in text_lower for word in system_words):
             return
+        # Команды в группах не считаются активностью и не должны менять лидера.
+        if text_lower.startswith("/"):
+            return
 
     events = db.get_active_events_for_chat(message.chat.id)
     if not events:
@@ -2174,6 +2538,8 @@ async def check_time_callback(cb: types.CallbackQuery):
 # --- НАПОМИНАНИЯ О КОНЦЕ ПОДПИСКИ ---
 async def check_subscription_notifications():
     """Раз в цикл проверяем подписки: за 3 дня, за 1 день и после окончания."""
+    if db.subscriptions_frozen():
+        return
     today = datetime.date.today()
     kb = InlineKeyboardBuilder()
     kb.button(text="Купить подписку", callback_data="buy_sub", icon_custom_emoji_id=config.EMOJI["gem"])
@@ -2217,10 +2583,10 @@ async def check_subscription_notifications():
         if not stage or not text:
             continue
 
-        try:
-            await bot.send_sticker(user_id, sticker=config.SUB_EXPIRY_STICKER)
-        except Exception as e:
-            log.warning(f"sub expiry sticker {user_id}: {e}")
+        await send_sticker_asset(
+            user_id, config.SUB_EXPIRY_STICKER_PATH,
+            fallback_emoji_id=config.SUB_EXPIRY_STICKER, fallback_text="⏳",
+        )
         try:
             await bot.send_message(user_id, text, parse_mode="HTML", reply_markup=markup)
         except Exception as e:
@@ -2353,6 +2719,7 @@ async def handle_error(event: ErrorEvent):
 
 async def main():
     db.init_db()
+    db.ensure_owner_subscription(config.OWNER_ID)
     health_runner = await start_health_server()
     asyncio.create_task(timer_loop())
 

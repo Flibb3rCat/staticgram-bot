@@ -24,6 +24,8 @@ if USE_PG:
 # Подписки хранятся с точным временем: "1 день" = 24 часа с момента выдачи.
 # Формат без ':' — чтобы дату можно было передать в callback_data кнопки отката.
 EXP_FORMAT = "%Y-%m-%d-%H%M%S"
+# Всё, что выдаётся «навсегда», храним одной датой-маркером, а не +36500 дней.
+FOREVER_EXPIRY = "9999-12-31-235959"
 
 
 def format_expiry(value: datetime.datetime) -> str:
@@ -32,6 +34,8 @@ def format_expiry(value: datetime.datetime) -> str:
 
 def expiry_after_days(days: int) -> str:
     # Храним срок в UTC (сервер Actions живёт в UTC), а показываем пользователю МСК.
+    if days >= 36500:
+        return FOREVER_EXPIRY
     now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     return format_expiry(now_utc + datetime.timedelta(days=days))
 
@@ -55,6 +59,8 @@ def display_expiry(value: str) -> str:
     parsed = parse_expiry(value)
     if not parsed:
         return str(value)
+    if parsed.year >= 2090:
+        return "Бесконечно"
     # Старые записи вида «YYYY-MM-DD» уже были московской датой, новые хранятся в UTC.
     if not (isinstance(value, str) and len(value) == 10):
         parsed += datetime.timedelta(hours=3)
@@ -683,6 +689,15 @@ def set_subscription(user_id: int, username: str, expires_at: str, sub_type: str
     reset_subscription_notifications(user_id)
 
 
+def ensure_owner_subscription(user_id: int):
+    """У владельца подписка должна быть реально бессрочной, а не «до 2026»."""
+    sub = get_subscription(user_id)
+    if sub and is_forever(sub[2]) and (sub[3] or "").lower() == "owner":
+        return
+    name = (sub[1] if sub else None) or "owner"
+    set_subscription(user_id, name, FOREVER_EXPIRY, "Owner")
+
+
 def reset_subscription_notifications(user_id: int):
     conn = _connect()
     c = conn.cursor()
@@ -736,13 +751,14 @@ def get_user_access(user_id: int):
     conn.close()
     expires_at = row[0] if row else None
     admin = bool(row[1]) if row else False
-    parsed = parse_expiry(expires_at)
-    active = bool(parsed and datetime.datetime.now() <= parsed)
+    active = subscription_is_active(expires_at) if expires_at is not None else False
+    frozen = subscriptions_frozen() if expires_at is not None else False
     return {
         "is_admin": admin,
         "has_sub": active,
         "ever": expires_at is not None,
         "expires_at": expires_at,
+        "frozen": frozen,
     }
 
 
@@ -962,6 +978,73 @@ def remove_all_subscriptions():
     conn.commit()
     conn.close()
     return deleted
+
+
+def subscriptions_frozen() -> bool:
+    return get_setting("subs_frozen") == "1"
+
+
+def frozen_started_at() -> float:
+    try:
+        return float(get_setting("subs_frozen_at") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def subscription_is_active(expires_at: str) -> bool:
+    """Учитывает заморозку: срок, истёкший до её начала, не становится активным."""
+    parsed = parse_expiry(expires_at)
+    if not parsed:
+        return False
+    now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    if subscriptions_frozen():
+        start = frozen_started_at()
+        if start:
+            start_utc = datetime.datetime.fromtimestamp(
+                start, datetime.timezone.utc
+            ).replace(tzinfo=None)
+            return parsed > start_utc
+        return True
+    return now_utc <= parsed
+
+
+def freeze_all_subscriptions() -> int:
+    """Заморозка без потери дат: просто запоминаем момент и не даём срокам истекать."""
+    if subscriptions_frozen():
+        return len(get_all_subscriptions())
+    subs = get_all_subscriptions()
+    set_setting("subs_frozen", "1")
+    set_setting("subs_frozen_at", str(time.time()))
+    return len(subs)
+
+
+def unfreeze_all_subscriptions() -> int:
+    """Разморозка: добавляем к каждому сроку время, что подписки были заморожены."""
+    if not subscriptions_frozen():
+        return 0
+    frozen_at = frozen_started_at()
+    elapsed = max(0, time.time() - frozen_at) if frozen_at else 0
+    start_utc = (
+        datetime.datetime.fromtimestamp(frozen_at, datetime.timezone.utc).replace(tzinfo=None)
+        if frozen_at else None
+    )
+
+    subs = get_all_subscriptions()
+    for uid, uname, exp, status in subs:
+        if is_forever(exp):
+            continue
+        parsed = parse_expiry(exp)
+        if not parsed:
+            continue
+        # Просроченные до заморозки подписки не «оживают» задним числом.
+        if start_utc and parsed <= start_utc:
+            continue
+        new_exp = format_expiry(parsed + datetime.timedelta(seconds=elapsed))
+        set_subscription(uid, uname, new_exp, status)
+
+    set_setting("subs_frozen", "0")
+    set_setting("subs_frozen_at", "")
+    return len(subs)
 
 
 def change_subscription_time(user_id: int, delta_days: int, username: str = None):
