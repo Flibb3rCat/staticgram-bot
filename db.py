@@ -407,6 +407,19 @@ def get_setting(key):
     return row[0] if row else None
 
 
+def ping() -> float:
+    """Быстрая проверка БД для /ping, в миллисекундах."""
+    started = time.perf_counter()
+    conn = _connect()
+    try:
+        c = conn.cursor()
+        _exec(c, "SELECT 1")
+        c.fetchone()
+    finally:
+        conn.close()
+    return (time.perf_counter() - started) * 1000
+
+
 def set_setting(key, value):
     conn = _connect()
     c = conn.cursor()

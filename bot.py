@@ -7,6 +7,8 @@ import re
 import random
 import html
 import math
+import shutil
+import platform
 import datetime
 
 try:
@@ -80,6 +82,8 @@ BOTINFO_CHANNEL = "@botinfo"
 # Повторный /start в личке в пределах этого времени не спамит меню.
 START_COOLDOWN_SECONDS = 10
 _last_start_at = {}
+_HOST_STARTED_AT = time.monotonic()
+_LAST_MENU_MESSAGE = {}  # chat_id -> message_id последнего меню, чтобы удалять его перед новым
 AUTO_ACCEPT_ON = "+автопринятие"
 AUTO_ACCEPT_OFF = "-автопринятие"
 WASSUP_WORDS = {"wassup", "вассап", "васап", "wasap", "wasup", "вацап"}
@@ -243,16 +247,56 @@ def event_type_keyboard() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+def frozen_emoji() -> str:
+    """Стикер заморозки в тексте сообщения."""
+    return f'<tg-emoji emoji-id="{config.FROZEN_EMOJI_ID}">❄️</tg-emoji>'
+
+
+async def delete_message_safe(message):
+    try:
+        await message.delete()
+    except Exception as e:
+        log.debug(f"delete message: {e}")
+
+
+async def delete_last_output(chat_id: int, skip_message_id: int = None):
+    """Удаляет последнее меню перед показом следующего."""
+    message_id = _LAST_MENU_MESSAGE.pop(chat_id, None)
+    if not message_id or message_id == skip_message_id:
+        return
+    try:
+        await bot.delete_message(chat_id, message_id)
+    except Exception as e:
+        log.debug(f"delete last menu {chat_id}/{message_id}: {e}")
+
+
+async def send_tracked_answer(message: types.Message, text: str, **kwargs):
+    """Отправляет меню/ответ, предварительно удалив предыдущее сообщение бота."""
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    if chat_id is not None:
+        await delete_last_output(chat_id)
+    sent = await message.answer(text, **kwargs)
+    if chat_id is not None:
+        message_id = getattr(sent, "message_id", None)
+        if message_id:
+            _LAST_MENU_MESSAGE[chat_id] = message_id
+    return sent
+
+
 async def show_step(cb: types.CallbackQuery, text: str, markup: InlineKeyboardMarkup,
                     parse_mode: str = "HTML"):
-    """Показывает шаг в том же сообщении, где была нажата кнопка. Никогда не роняет хендлер."""
+    """Всегда удаляет старое сообщение и отправляет новое, а не редактирует."""
+    chat_id = getattr(getattr(cb.message, "chat", None), "id", None)
+    current_id = getattr(cb.message, "message_id", None)
+    if chat_id is not None:
+        await delete_last_output(chat_id, current_id)
+    await delete_message_safe(cb.message)
     try:
-        await cb.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode)
-        return
-    except Exception as e:
-        log.warning(f"show_step edit: {e}")
-    try:
-        await cb.message.answer(text, reply_markup=markup, parse_mode=parse_mode)
+        sent = await cb.message.answer(text, reply_markup=markup, parse_mode=parse_mode)
+        if chat_id is not None:
+            message_id = getattr(sent, "message_id", None)
+            if message_id:
+                _LAST_MENU_MESSAGE[chat_id] = message_id
     except Exception as e:
         log.warning(f"show_step answer: {e}")
 
@@ -506,7 +550,7 @@ def admin_panel_keyboard(owner: bool) -> InlineKeyboardMarkup:
     if db.subscriptions_frozen():
         kb.button(text="Разморозить все подписки", callback_data="admin_unfreeze_all", icon_custom_emoji_id=config.EMOJI["allow"])
     else:
-        kb.button(text="Заморозить все подписки", callback_data="admin_freeze_all", icon_custom_emoji_id=config.EMOJI["bell"])
+        kb.button(text="Заморозить все подписки", callback_data="admin_freeze_all", icon_custom_emoji_id=config.FROZEN_EMOJI_ID)
     kb.button(text="Изменить время подписки", callback_data="admin_changesub")
     kb.button(text="Обновить бесплатную всем", callback_data="admin_free_all")
     kb.button(text="Уведомление всем", callback_data="admin_broadcast")
@@ -683,13 +727,11 @@ async def admin_panel_cb(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
     await state.clear()
 
-    try:
-        await cb.message.delete()
-    except:
-        pass
-
+    await delete_message_safe(cb.message)
     markup = admin_panel_keyboard(is_owner(cb.from_user.id))
-    await cb.message.answer("<b>Админ-панель</b>", reply_markup=markup, parse_mode="HTML")
+    await send_tracked_answer(
+        cb.message, "<b>Админ-панель</b>", reply_markup=markup, parse_mode="HTML"
+    )
 
 
 @dp.callback_query(F.data == "admin_add")
@@ -1161,7 +1203,7 @@ async def notify_subscriptions_frozen():
     """Стикер-снежинка + понятное сообщение каждому, у кого есть подписка."""
     subs = db.get_all_subscriptions()
     text = (
-        "❄️ <b>Все подписки заморожены</b>\n\n"
+        f"{frozen_emoji()} <b>Все подписки заморожены</b>\n\n"
         "Срок действия не уменьшается, пока заморозка включена. "
         "После разморозки время продолжит идти с того же места."
     )
@@ -1193,7 +1235,7 @@ async def admin_freeze_all_cb(cb: types.CallbackQuery):
     if db.subscriptions_frozen():
         await show_step(
             cb,
-            "❄️ Подписки уже заморожены. Сроки не уменьшаются.",
+            f"{frozen_emoji()} Подписки уже заморожены. Сроки не уменьшаются.",
             back_keyboard("admin_panel"),
         )
         return
@@ -1202,8 +1244,8 @@ async def admin_freeze_all_cb(cb: types.CallbackQuery):
     await notify_subscriptions_frozen()
     await show_step(
         cb,
-        f"❄️ Подписки заморожены: <b>{count}</b>\n\n"
-        "Все сроки остановлены. Всем подписчикам отправлено уведомление со снежинкой.",
+        f"{frozen_emoji()} Подписки заморожены: <b>{count}</b>\n\n"
+        "Все сроки остановлены. Всем подписчикам отправлено уведомление.",
         back_keyboard("admin_panel"),
     )
 
@@ -1346,9 +1388,10 @@ async def admin_free_all_cb(cb: types.CallbackQuery):
         if not has_active_sub(uid):
             db.set_subscription(uid, uname, new_exp, "Тестовая")
             count += 1
-    await cb.message.answer(
+    await show_step(
+        cb,
         f"✅ Выдана бесплатная подписка на 1 день для {count} пользователей.",
-        parse_mode="HTML", reply_markup=back_keyboard("admin_panel"),
+        back_keyboard("admin_panel"),
     )
 
 
@@ -1574,7 +1617,7 @@ def main_menu(user_id: int, username: str):
         return text, kb.as_markup()
 
     kb.button(text="Создать ивент", callback_data="create_event", icon_custom_emoji_id="2771729411409068802")
-    kb.button(text="Мои ивенты", callback_data="my_events", icon_custom_emoji_id=config.EMOJI["crown"])
+    kb.button(text="Мои ивенты", callback_data="my_events", icon_custom_emoji_id=config.MY_EVENTS_STICKER)
     kb.button(text="Моя подписка", callback_data="my_sub", icon_custom_emoji_id="5870555357285996974")
     if access["has_sub"] and not is_owner(user_id) and not db.is_forever(access.get("expires_at")):
         kb.button(text="Продлить подписку", callback_data="extend_sub", icon_custom_emoji_id=config.EMOJI["gem"])
@@ -1589,7 +1632,10 @@ def main_menu(user_id: int, username: str):
     elif db.is_forever(access.get("expires_at")):
         text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} у тебя осталось: Бесконечно'
     elif access.get("frozen"):
-        text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} твоя подписка заморожена ❄️'
+        text = (
+            f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> '
+            f"Привет {username} твоя подписка заморожена {frozen_emoji()}"
+        )
     else:
         parsed = db.parse_expiry(access["expires_at"])
         hours_total = math.ceil((parsed - db.utcnow()).total_seconds() / 3600) if parsed else 0
@@ -1609,7 +1655,7 @@ async def start_private(message: types.Message):
     username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
     db.register_user(user_id, message.from_user.username or message.from_user.first_name)
     text, markup = main_menu(user_id, username)
-    await message.answer(text, reply_markup=markup, parse_mode="HTML")
+    await send_tracked_answer(message, text, reply_markup=markup, parse_mode="HTML")
 
 
 def _norm_wassup(text: str) -> str:
@@ -1655,24 +1701,95 @@ async def wassup_sticker(message: types.Message):
             log.warning(f"wassup emoji fallback {chat_id}: {e}")
 
 
-@dp.message(Command("ping"))
-async def ping_cmd(message: types.Message):
-    """Показывает пинг до StaticGram API (через него бот общается с Telegram)."""
+async def tcp_ping(host: str, port: int, timeout: float = 2.0):
+    """Измеряем задержку до хоста через TCP — без внешних утилит и зависимостей."""
     started = time.perf_counter()
     try:
-        await bot.get_me()
-    except Exception as e:
-        await message.answer(
-            f'{emoji("cross")} Не удалось измерить пинг: <code>{html.escape(str(e))}</code>',
-            parse_mode="HTML",
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout
         )
-        return
-    api_ms = (time.perf_counter() - started) * 1000
-    await message.answer(
-        f'{emoji("star")} <b>Понг!</b>\n'
-        f"Пинг StaticGram API: <b>{api_ms:.0f} мс</b>",
-        parse_mode="HTML",
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return (time.perf_counter() - started) * 1000
+    except Exception:
+        return None
+
+
+def host_resources_text() -> str:
+    parts = []
+    try:
+        parts.append(f"CPU load <b>{os.getloadavg()[0]:.2f}</b>")
+    except Exception:
+        pass
+    try:
+        info = {}
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                key, value = line.split(":", 1)
+                info[key] = float(value.strip().split()[0])
+        total = info.get("MemTotal", 0)
+        available = info.get("MemAvailable", info.get("MemFree", 0))
+        if total:
+            used = total - available
+            parts.append(
+                f"RAM <b>{used // 1024:.0f}/{total // 1024:.0f} МБ</b> "
+                f"(<b>{used / total * 100:.0f}%</b>)"
+            )
+    except Exception:
+        pass
+    return " · ".join(parts) if parts else "нет данных"
+
+
+@dp.message(Command("ping"))
+async def ping_cmd(message: types.Message):
+    """Подробный пинг: API, БД, бот-хост и сам процесс."""
+    lines = [f'{emoji("star")} <b>Понг!</b>']
+
+    api_ms = None
+    try:
+        started = time.perf_counter()
+        await bot.get_me()
+        api_ms = (time.perf_counter() - started) * 1000
+        lines.append(f"🌐 StaticGram API: <b>{api_ms:.0f} мс</b>")
+    except Exception as e:
+        lines.append(f"🌐 StaticGram API: <b>ошибка</b> (<code>{html.escape(str(e))}</code>)")
+
+    try:
+        db_ms = db.ping()
+        lines.append(f"🗄️ База данных: <b>{db_ms:.0f} мс</b>")
+    except Exception as e:
+        lines.append(f"🗄️ База данных: <b>ошибка</b> (<code>{html.escape(str(e))}</code>)")
+
+    cf_ms, google_ms = await asyncio.gather(
+        tcp_ping("1.1.1.1", 53),
+        tcp_ping("8.8.8.8", 53),
     )
+    fmt_ping = lambda value: f"{value:.0f} мс" if value is not None else "нет ответа"
+    lines.append(
+        f"📡 Пинг хоста: Cloudflare <b>{fmt_ping(cf_ms)}</b> · "
+        f"Google <b>{fmt_ping(google_ms)}</b>"
+    )
+
+    uptime_min = (time.monotonic() - _HOST_STARTED_AT) / 60
+    lines.append(f"🖥️ Хост бота: <b>{platform.system()} {platform.release()}</b>")
+    lines.append(f"🐍 Python: <b>{platform.python_version()}</b>")
+    lines.append(f"⏱️ Аптайм процесса: <b>{uptime_min:.1f} мин</b>")
+    lines.append(f"📊 Ресурсы: {host_resources_text()}")
+    disk = shutil.disk_usage('.')
+    lines.append(
+        f"💾 Диск: <b>{disk.free // (1024**3)} ГБ свободно</b> "
+        f"из {disk.total // (1024**3)} ГБ"
+    )
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    lines.append(
+        f"🕒 Время хоста: <b>{now_utc:%H:%M:%S} UTC</b> / "
+        f"<b>{now_utc + datetime.timedelta(hours=3):%H:%M:%S} МСК</b>"
+    )
+
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 async def botinfo_subscribed(user_id: int) -> bool:
@@ -1795,7 +1912,7 @@ async def my_sub_cb(cb: types.CallbackQuery):
         days = "∞"
         hours = ""
     elif frozen:
-        exp_date = f"заморожена (после разморозки — {exp_date})"
+        exp_date = f"заморожена ❄️ (после разморозки — {exp_date})"
 
     await cb.answer(
         f"💎 Ваша подписка\n"
@@ -1810,18 +1927,15 @@ async def my_sub_cb(cb: types.CallbackQuery):
 async def back_to_main_cb(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
     await state.clear()
-    try:
-        await cb.message.delete()
-    except:
-        pass
-    
+
     user_id = cb.from_user.id
     username = f"@{cb.from_user.username}" if cb.from_user.username else cb.from_user.first_name
 
     # Возвращаемся в то же меню, что и при /start: без подписки — магазин,
     # с подпиской — создание ивентов. Раньше здесь всегда было меню подписчика.
+    await delete_message_safe(cb.message)
     text, markup = main_menu(user_id, username)
-    await cb.message.answer(text, reply_markup=markup, parse_mode="HTML")
+    await send_tracked_answer(cb.message, text, reply_markup=markup, parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "create_event")

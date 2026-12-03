@@ -16,6 +16,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+import config
+
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
@@ -134,6 +136,13 @@ def main():
     payload = {
         "created_at_utc": now.isoformat(),
         "source": source,
+        # Владелец и неизменяемые константы живут в коде — фиксируем их в бэкапе,
+        # чтобы после смены хостинга не потерять «овнерку» и маркеры подписок.
+        "meta": {
+            "owner_id": config.OWNER_ID,
+            "api_base": config.API_BASE,
+            "forever_expiry": "9999-12-31-235959",
+        },
         "tables": data,
     }
     out_path.write_text(
