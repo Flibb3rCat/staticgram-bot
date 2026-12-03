@@ -256,7 +256,7 @@ def frozen_emoji() -> str:
 
 async def show_step(cb: types.CallbackQuery, text: str, markup: InlineKeyboardMarkup,
                     parse_mode: str = "HTML"):
-    """Редактирует текущее сообщение меню. Ничего не удаляем и не плодим копии."""
+    """Редактирует меню на месте. Если нельзя — удаляет старое и шлёт новое."""
     try:
         await cb.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode)
         return
@@ -264,7 +264,13 @@ async def show_step(cb: types.CallbackQuery, text: str, markup: InlineKeyboardMa
         if "message is not modified" in str(e).lower():
             return
         log.warning(f"show_step edit: {e}")
-    # Если сообщение нельзя отредактировать (например, это медиа), шлём новое.
+
+    # Fallback: сообщение нельзя отредактировать (например, это медиа).
+    # Удаляем его, чтобы не оставлять два меню, и отправляем новое.
+    try:
+        await cb.message.delete()
+    except Exception as e:
+        log.debug(f"show_step delete: {e}")
     try:
         await cb.message.answer(text, reply_markup=markup, parse_mode=parse_mode)
     except Exception as e:
