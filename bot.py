@@ -126,6 +126,15 @@ def fmt_seconds(sec: int) -> str:
     return f"{sec} сек"
 
 
+def msk_time(ts: float = None) -> str:
+    """Время в МСК независимо от часового пояса сервера."""
+    if ts is None:
+        base = db.utcnow()
+    else:
+        base = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).replace(tzinfo=None)
+    return (base + datetime.timedelta(hours=3)).strftime("%H:%M")
+
+
 def has_active_sub(user_id: int) -> bool:
     sub = db.get_subscription(user_id)
     if not sub:
@@ -278,10 +287,9 @@ def events_banned() -> bool:
 def creation_block_reason(user_id: int, chat_id: int, event_type: str,
                           ignore_event_id: int = None, allow_ban: bool = False) -> str:
     """Возвращает причину, по которой ивент создавать нельзя, или пустую строку."""
-    # Владелец игнорирует любые запреты: и глобальный, и «один ивент типа на чат».
-    if is_owner(user_id):
-        return ""
-    if events_banned() and not allow_ban:
+    # Владелец игнорирует только глобальный бан. Правило «один ивент типа на чат»
+    # действует для всех, включая владельца.
+    if events_banned() and not allow_ban and not is_owner(user_id):
         return EVENT_BAN_TEXT
     existing = db.find_event_by_type(chat_id, event_type)
     if existing and existing["id"] != ignore_event_id:
@@ -529,8 +537,7 @@ async def set_logs_cmd(message: types.Message):
 
 
 async def is_chat_admin(chat_id: int, user_id: int) -> bool:
-    if is_admin(user_id):
-        return True
+    """Только реальный администратор этого чата, а не глобальный админ бота."""
     try:
         member = await bot.get_chat_member(chat_id, user_id)
         return member.status in ("administrator", "creator", "owner")
@@ -941,20 +948,16 @@ def sub_line(uid, uname, exp, status) -> str:
 
 
 def stats_main_text() -> str:
-    now = datetime.datetime.now()
     subs = db.get_all_subscriptions()
     premium = sum(1 for s in subs if sub_kind(s[3]) == "premium")
     tests = sum(1 for s in subs if sub_kind(s[3]) == "test")
     forever = sum(1 for s in subs if db.is_forever(s[2]))
+    frozen = db.subscriptions_frozen()
+    frozen_at = db.frozen_started_at() if frozen else 0.0
     active = 0
     for _uid, _uname, exp, _status in subs:
-        if db.is_forever(exp):
+        if db.subscription_is_active(exp, frozen=frozen, frozen_at=frozen_at):
             active += 1
-            continue
-        parsed = db.parse_expiry(exp)
-        if parsed and parsed > now:
-            active += 1
-    frozen = db.subscriptions_frozen()
     stats = db.get_payment_stats()
     lines = [
         "📊 <b>Статистика StaticGram</b>",
@@ -1589,7 +1592,7 @@ def main_menu(user_id: int, username: str):
         text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} твоя подписка заморожена ❄️'
     else:
         parsed = db.parse_expiry(access["expires_at"])
-        hours_total = math.ceil((parsed - datetime.datetime.now()).total_seconds() / 3600) if parsed else 0
+        hours_total = math.ceil((parsed - db.utcnow()).total_seconds() / 3600) if parsed else 0
         days, hours = divmod(max(hours_total, 0), 24)
         text = f'<tg-emoji emoji-id="3351476618329111640">👀</tg-emoji> Привет {username} у тебя осталось: {days} дней {hours} часов'
 
@@ -1946,8 +1949,12 @@ async def gift_publish_now_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
         await cb.answer("У вас нет подписки!", show_alert=True)
         return
-    await cb.answer()
     data = await state.get_data()
+    if is_owner(cb.from_user.id) and not await owner_chat_allowed(cb.from_user.id, data["chat_id"]):
+        await state.clear()
+        await cb.answer("❌ Это не ваш канал. Публикация ивента запрещена.", show_alert=True)
+        return
+    await cb.answer()
     reason = creation_block_reason(cb.from_user.id, data["chat_id"], "gift")
     if reason:
         await state.clear()
@@ -2039,7 +2046,7 @@ async def _schedule_bump(source, state: FSMContext, minutes: int):
         source.from_user.id, data["chat_id"], "bump",
         hold_seconds=data["hold_seconds"], chat_title=data.get("chat_title"), event_id=event_id,
     )
-    when = (datetime.datetime.now() + datetime.timedelta(minutes=minutes)).strftime("%H:%M")
+    when = msk_time(time.time() + minutes * 60)
     text = (
         f'✅ Ивент запланирован на <b>{when}</b> (через {minutes} мин).\n'
         f"Длительность: <b>{fmt_seconds(data['hold_seconds'])}</b>\n"
@@ -2070,7 +2077,7 @@ async def _schedule_gift(source, state: FSMContext, minutes: int):
         source.from_user.id, data["chat_id"], "gift",
         chance=data["chance"], chat_title=data.get("chat_title"), event_id=event_id,
     )
-    when = (datetime.datetime.now() + datetime.timedelta(minutes=minutes)).strftime("%H:%M")
+    when = msk_time(time.time() + minutes * 60)
     text = (
         f'✅ Ивент запланирован на <b>{when}</b> (через {minutes} мин).\n'
         f"Сообщение появится в группе само. Управление — в этой личке."
@@ -2191,8 +2198,12 @@ async def bump_publish_now_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
         await cb.answer("У вас нет подписки!", show_alert=True)
         return
-    await cb.answer()
     data = await state.get_data()
+    if is_owner(cb.from_user.id) and not await owner_chat_allowed(cb.from_user.id, data["chat_id"]):
+        await state.clear()
+        await cb.answer("❌ Это не ваш канал. Публикация ивента запрещена.", show_alert=True)
+        return
+    await cb.answer()
     reason = creation_block_reason(cb.from_user.id, data["chat_id"], "bump")
     if reason:
         await state.clear()
@@ -2412,7 +2423,7 @@ async def event_status_cb(cb: types.CallbackQuery):
         return
     if not event or not event["active"]:
         if event and event.get("publish_at"):
-            when = datetime.datetime.fromtimestamp(event["publish_at"]).strftime("%H:%M")
+            when = msk_time(event["publish_at"])
             text = f"⏳ Статус: ивент запланирован на {when}."
         else:
             text = "🛑 Статус: ивент неактивен."
@@ -2540,7 +2551,7 @@ async def check_subscription_notifications():
     """Раз в цикл проверяем подписки: за 3 дня, за 1 день и после окончания."""
     if db.subscriptions_frozen():
         return
-    today = datetime.date.today()
+    today = db.utcnow().date()
     kb = InlineKeyboardBuilder()
     kb.button(text="Купить подписку", callback_data="buy_sub", icon_custom_emoji_id=config.EMOJI["gem"])
     kb.button(text="Главное меню", callback_data="back_to_main", icon_custom_emoji_id="1846679573179567284")
@@ -2610,6 +2621,23 @@ async def timer_loop():
             # Отложенная публикация ивентов «Подарок за актив»
             for ev in db.get_scheduled_events():
                 if not ev["publish_at"] or ev["publish_at"] > now:
+                    continue
+                creator_id = ev.get("creator_id")
+                if (creator_id and is_owner(creator_id)
+                        and not await owner_chat_allowed(creator_id, ev["chat_id"])):
+                    db.deactivate_event(ev["chat_id"], event_id=ev["id"])
+                    log.info(
+                        "Публикация ивента #%s отменена: овнер больше не админ в %s",
+                        ev["id"], ev["chat_id"],
+                    )
+                    try:
+                        await bot.send_message(
+                            creator_id,
+                            "❌ Запланированный ивент отменён: ты больше не "
+                            "администратор этой группы.",
+                        )
+                    except Exception:
+                        pass
                     continue
                 try:
                     await bot.send_message(

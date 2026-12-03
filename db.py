@@ -73,6 +73,22 @@ def is_forever(value: str) -> bool:
     return bool(parsed and parsed.year >= 2090)
 
 
+def utcnow() -> datetime.datetime:
+    """Текущее время в UTC без tzinfo — в этом виде хранятся все сроки."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def effective_now_utc() -> datetime.datetime:
+    """Время, по которому считаем остаток: при заморозке оно стоит на её старте."""
+    if subscriptions_frozen():
+        start = frozen_started_at()
+        if start:
+            return datetime.datetime.fromtimestamp(
+                start, datetime.timezone.utc
+            ).replace(tzinfo=None)
+    return utcnow()
+
+
 TIME_TYPE = "DOUBLE PRECISION" if USE_PG else "REAL"
 PAYMENT_ID_COL = "id BIGSERIAL PRIMARY KEY" if USE_PG else "id INTEGER PRIMARY KEY AUTOINCREMENT"
 
@@ -991,14 +1007,17 @@ def frozen_started_at() -> float:
         return 0.0
 
 
-def subscription_is_active(expires_at: str) -> bool:
+def subscription_is_active(expires_at: str, frozen: bool = None,
+                           frozen_at: float = None) -> bool:
     """Учитывает заморозку: срок, истёкший до её начала, не становится активным."""
     parsed = parse_expiry(expires_at)
     if not parsed:
         return False
-    now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-    if subscriptions_frozen():
-        start = frozen_started_at()
+    now_utc = utcnow()
+    if frozen is None:
+        frozen = subscriptions_frozen()
+    if frozen:
+        start = frozen_at if frozen_at is not None else frozen_started_at()
         if start:
             start_utc = datetime.datetime.fromtimestamp(
                 start, datetime.timezone.utc
@@ -1053,7 +1072,7 @@ def change_subscription_time(user_id: int, delta_days: int, username: str = None
         sub = get_subscription(user_id)
         return sub[2] if sub else None
 
-    today = datetime.date.today()
+    today = utcnow().date()
     sub = get_subscription(user_id)
     if not sub:
         if delta_days < 0:
@@ -1062,7 +1081,7 @@ def change_subscription_time(user_id: int, delta_days: int, username: str = None
         set_subscription(user_id, username or str(user_id), new_str, "Premium")
         return new_str
 
-    current = parse_expiry(sub[2]) or datetime.datetime.now()
+    current = parse_expiry(sub[2]) or utcnow()
     if current.date() < today:
         current = datetime.datetime.combine(today, current.time())
 
@@ -1089,7 +1108,8 @@ def get_subscription_time_left(user_id: int):
     exp_date = parse_expiry(sub[2])
     if not exp_date:
         return 0, 0
-    now = datetime.datetime.now()
+    # При заморозке остаток не должен уменьшаться: считаем от её начала.
+    now = effective_now_utc()
     if now > exp_date:
         return 0, 0
 
