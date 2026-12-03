@@ -26,7 +26,10 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import ErrorEvent, FSInputFile, InlineKeyboardMarkup, LabeledPrice, PreCheckoutQuery
+from aiogram.types import (
+    ErrorEvent, FSInputFile, InlineKeyboardMarkup, LabeledPrice, PreCheckoutQuery,
+    ReactionTypeEmoji,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import config
@@ -2563,13 +2566,40 @@ async def event_status_cb(cb: types.CallbackQuery):
 
 
 # --- ЛОГИКА ПЕРЕБИВА В ГРУППЕ ---
+ACTIVITY_REACTION = "🔥"
+
+
+async def react_to_activity(message: types.Message):
+    """Ставим реакцию на сообщение, которое забрало лидерство в перебиве."""
+    try:
+        await bot.set_message_reaction(
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            reaction=[ReactionTypeEmoji(emoji=ACTIVITY_REACTION)],
+        )
+    except Exception as e:
+        # Реакция — cosmetic: если StaticGram её не поддерживает, ивент всё равно работает.
+        log.debug(
+            "set reaction %s/%s: %s",
+            message.chat.id, getattr(message, "message_id", None), e,
+        )
+
+
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def on_group_message(message: types.Message):
     if message.from_user is None or message.from_user.is_bot:
         return
     if message.new_chat_members or message.left_chat_member:
         return
-    if not message.text and not message.photo and not message.video and not message.sticker and not message.document and not message.voice and not message.video_note:
+    activity = any(
+        getattr(message, field, None)
+        for field in (
+            "text", "caption", "photo", "sticker", "video", "video_note",
+            "animation", "document", "voice", "audio", "dice", "location",
+            "contact", "poll",
+        )
+    )
+    if not activity:
         return
     if message.text:
         system_words = ["вступил", "вступила", "присоединился", "присоединилась", "вошел", "вошла", "приглашению", "добавил", "добавила"]
@@ -2622,6 +2652,7 @@ async def on_group_message(message: types.Message):
             "Новый лидер event=%s в %s: %s, hold=%ss, deadline=%s",
             event["id"], message.chat.id, user.id, event["hold_seconds"], deadline,
         )
+        await react_to_activity(message)
         kb = InlineKeyboardBuilder()
         kb.button(text="⏱ Узнать время", callback_data=f"checktime:{event['id']}")
         await message.answer(
