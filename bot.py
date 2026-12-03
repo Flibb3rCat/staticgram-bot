@@ -86,7 +86,6 @@ BOTINFO_CHANNEL = "@botinfo"
 START_COOLDOWN_SECONDS = 10
 _last_start_at = {}
 _HOST_STARTED_AT = time.monotonic()
-_LAST_MENU_MESSAGE = {}  # chat_id -> message_id последнего меню, чтобы удалять его перед новым
 AUTO_ACCEPT_ON = "+автопринятие"
 AUTO_ACCEPT_OFF = "-автопринятие"
 WASSUP_WORDS = {"wassup", "вассап", "васап", "wasap", "wasup", "вацап"}
@@ -255,51 +254,19 @@ def frozen_emoji() -> str:
     return f'<tg-emoji emoji-id="{config.FROZEN_EMOJI_ID}">❄️</tg-emoji>'
 
 
-async def delete_message_safe(message):
-    try:
-        await message.delete()
-    except Exception as e:
-        log.debug(f"delete message: {e}")
-
-
-async def delete_last_output(chat_id: int, skip_message_id: int = None):
-    """Удаляет последнее меню перед показом следующего."""
-    message_id = _LAST_MENU_MESSAGE.pop(chat_id, None)
-    if not message_id or message_id == skip_message_id:
-        return
-    try:
-        await bot.delete_message(chat_id, message_id)
-    except Exception as e:
-        log.debug(f"delete last menu {chat_id}/{message_id}: {e}")
-
-
-async def send_tracked_answer(message: types.Message, text: str, **kwargs):
-    """Отправляет меню/ответ, предварительно удалив предыдущее сообщение бота."""
-    chat_id = getattr(getattr(message, "chat", None), "id", None)
-    if chat_id is not None:
-        await delete_last_output(chat_id)
-    sent = await message.answer(text, **kwargs)
-    if chat_id is not None:
-        message_id = getattr(sent, "message_id", None)
-        if message_id:
-            _LAST_MENU_MESSAGE[chat_id] = message_id
-    return sent
-
-
 async def show_step(cb: types.CallbackQuery, text: str, markup: InlineKeyboardMarkup,
                     parse_mode: str = "HTML"):
-    """Всегда удаляет старое сообщение и отправляет новое, а не редактирует."""
-    chat_id = getattr(getattr(cb.message, "chat", None), "id", None)
-    current_id = getattr(cb.message, "message_id", None)
-    if chat_id is not None:
-        await delete_last_output(chat_id, current_id)
-    await delete_message_safe(cb.message)
+    """Редактирует текущее сообщение меню. Ничего не удаляем и не плодим копии."""
     try:
-        sent = await cb.message.answer(text, reply_markup=markup, parse_mode=parse_mode)
-        if chat_id is not None:
-            message_id = getattr(sent, "message_id", None)
-            if message_id:
-                _LAST_MENU_MESSAGE[chat_id] = message_id
+        await cb.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode)
+        return
+    except Exception as e:
+        if "message is not modified" in str(e).lower():
+            return
+        log.warning(f"show_step edit: {e}")
+    # Если сообщение нельзя отредактировать (например, это медиа), шлём новое.
+    try:
+        await cb.message.answer(text, reply_markup=markup, parse_mode=parse_mode)
     except Exception as e:
         log.warning(f"show_step answer: {e}")
 
@@ -730,11 +697,8 @@ async def admin_panel_cb(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
     await state.clear()
 
-    await delete_message_safe(cb.message)
     markup = admin_panel_keyboard(is_owner(cb.from_user.id))
-    await send_tracked_answer(
-        cb.message, "<b>Админ-панель</b>", reply_markup=markup, parse_mode="HTML"
-    )
+    await show_step(cb, "<b>Админ-панель</b>", markup)
 
 
 @dp.callback_query(F.data == "admin_add")
@@ -1658,7 +1622,7 @@ async def start_private(message: types.Message):
     username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
     db.register_user(user_id, message.from_user.username or message.from_user.first_name)
     text, markup = main_menu(user_id, username)
-    await send_tracked_answer(message, text, reply_markup=markup, parse_mode="HTML")
+    await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
 def _norm_wassup(text: str) -> str:
@@ -1936,9 +1900,8 @@ async def back_to_main_cb(cb: types.CallbackQuery, state: FSMContext):
 
     # Возвращаемся в то же меню, что и при /start: без подписки — магазин,
     # с подпиской — создание ивентов. Раньше здесь всегда было меню подписчика.
-    await delete_message_safe(cb.message)
     text, markup = main_menu(user_id, username)
-    await send_tracked_answer(cb.message, text, reply_markup=markup, parse_mode="HTML")
+    await show_step(cb, text, markup)
 
 
 @dp.callback_query(F.data == "create_event")
