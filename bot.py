@@ -82,9 +82,6 @@ MAIN_STICKER = "1846679573179567284"
 BACK_STICKER = "425584634348836108"
 BOTINFO_CHANNEL = "@botinfo"
 
-# Повторный /start в личке в пределах этого времени не спамит меню.
-START_COOLDOWN_SECONDS = 10
-_last_start_at = {}
 _HOST_STARTED_AT = time.monotonic()
 AUTO_ACCEPT_ON = "+автопринятие"
 AUTO_ACCEPT_OFF = "-автопринятие"
@@ -1621,10 +1618,6 @@ def main_menu(user_id: int, username: str):
 @dp.message(F.chat.type == "private", CommandStart())
 async def start_private(message: types.Message):
     user_id = message.from_user.id
-    now = time.monotonic()
-    if now - _last_start_at.get(user_id, 0.0) < START_COOLDOWN_SECONDS:
-        return
-    _last_start_at[user_id] = now
     username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
     db.register_user(user_id, message.from_user.username or message.from_user.first_name)
     text, markup = main_menu(user_id, username)
