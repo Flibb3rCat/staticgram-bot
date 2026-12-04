@@ -1218,18 +1218,24 @@ async def notify_subscriptions_frozen():
         "После разморозки время продолжит идти с того же места."
     )
     for uid, _uname, _exp, _status in subs:
-        # Стикер-снежинка TGP (990802966429491733): отправляем локальный .tgs, потом по ID.
+        # Стикер-снежинка TGP (990802966429491733): file_id → ID → локальный .tgs.
         sent = False
         try:
-            await bot.send_sticker(uid, sticker=FSInputFile(config.FREEZE_STICKER_PATH))
+            await bot.send_sticker(uid, sticker=config.FREEZE_STICKER_FILE_ID)
             sent = True
         except Exception as e:
-            log.warning(f"freeze local sticker {uid}: {e}")
+            log.warning(f"freeze sticker file_id {uid}: {e}")
         if not sent:
             try:
                 await bot.send_sticker(uid, sticker=config.FREEZE_STICKER)
+                sent = True
             except Exception as e:
                 log.warning(f"freeze sticker {uid}: {e}")
+        if not sent:
+            try:
+                await bot.send_sticker(uid, sticker=FSInputFile(config.FREEZE_STICKER_PATH))
+            except Exception as e:
+                log.warning(f"freeze local sticker {uid}: {e}")
         try:
             await bot.send_message(uid, text, parse_mode="HTML")
         except Exception as e:
@@ -1260,6 +1266,34 @@ async def admin_freeze_all_cb(cb: types.CallbackQuery):
     )
 
 
+async def notify_subscriptions_unfrozen():
+    """Стикер-разморозка + сообщение каждому, у кого есть подписка."""
+    subs = db.get_all_subscriptions()
+    text = (
+        "\u2600\ufe0f <b>Все подписки разморожены</b>\n\n"
+        "Срок действия снова идёт. Время заморозки добавлено к каждому сроку — "
+        "ничего не потеряно."
+    )
+    for uid, _uname, _exp, _status in subs:
+        # Стикер разморозки TGP (5807654210715522568): file_id → ID.
+        try:
+            await bot.send_sticker(uid, sticker=config.UNFREEZE_STICKER_FILE_ID)
+        except Exception as e:
+            log.warning(f"unfreeze sticker file_id {uid}: {e}")
+            try:
+                await bot.send_sticker(uid, sticker=config.UNFREEZE_STICKER)
+            except Exception as e2:
+                log.warning(f"unfreeze sticker {uid}: {e2}")
+                try:
+                    await bot.send_sticker(uid, sticker=FSInputFile(config.UNFREEZE_STICKER_PATH))
+                except Exception as e3:
+                    log.warning(f"unfreeze local sticker {uid}: {e3}")
+        try:
+            await bot.send_message(uid, text, parse_mode="HTML")
+        except Exception as e:
+            log.warning(f"unfreeze message {uid}: {e}")
+
+
 @dp.callback_query(F.data == "admin_unfreeze_all")
 async def admin_unfreeze_all_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
@@ -1270,6 +1304,7 @@ async def admin_unfreeze_all_cb(cb: types.CallbackQuery):
         await show_step(cb, "Подписки и так не заморожены.", back_keyboard("admin_panel"))
         return
     count = db.unfreeze_all_subscriptions()
+    await notify_subscriptions_unfrozen()
     await show_step(
         cb,
         f"✅ <b>Подписки разморожены: {count}</b>\n\n"

@@ -2,17 +2,17 @@
 
 Бот работает через long polling, поэтому публичный адрес или вебхук не нужен — только постоянно запущенный процесс с доступом в интернет. База данных всегда в Supabase PostgreSQL (`DATABASE_URL`).
 
-## Текущий хостинг: Fly.io (активно)
+## Текущий хостинг: локальный ПК (активно)
 
-- App: `staticgram-bestevent`, регион `ams`, 1 машина `shared-cpu-1x / 256 MB`.
-- Образ собирается из `Dockerfile` (запуск `python bot.py`), конфиг — `fly.toml`.
-- Секреты: `BOT_TOKEN`, `DATABASE_URL`, `STATICGRAM_API_BASE` (проверка: `fly secrets list -a staticgram-bestevent`).
-- GitHub Actions **отключён** (`gh workflow list --all` → `disabled_manually`), чтобы не было `TelegramConflictError` при long polling.
-- Логи: `fly logs -a staticgram-bestevent`; статус: `fly status -a staticgram-bestevent`.
-- Деплой после изменений: `fly deploy --ha=false --now --depot=false` (Depot-билдер иногда рвёт соединение; локальный Docker не нужен).
-- Обновить секрет: `fly secrets set KEY=value -a staticgram-bestevent` (машина перезапустится).
-- Остановленную машину поднять: `fly machine start <id> -a staticgram-bestevent` или `fly deploy`.
-- Лимиты: без карты — стартовый кредит, затем машину приостанавливают. С картой — $5 usage в месяц; одна машина ~$2/мес, то есть фактически $0, пока расход меньше $5.
+Fly.io без карты больше не держит бота: триал останавливает машину через 5 минут (`Trial machine stopping. To run for longer than 5m0s, add a credit card`). Поэтому бот запущен прямо на этом ПК — бесплатно, без карты и без GitHub.
+
+- Запуск: `run_bot.ps1` в корне проекта. Скрипт держит ровно один процесс и перезапускает его через 5 секунд после падения.
+- Автозапуск: планировщик Windows, задача `StaticGramBot` (триггер «при входе пользователя»). Проверка: `Get-ScheduledTask -TaskName StaticGramBot`.
+- Вручную: `Start-ScheduledTask -TaskName StaticGramBot` / `Stop-ScheduledTask -TaskName StaticGramBot` (и завершить `python.exe` с `bot.py`).
+- Логи: `logs\bot.out.log`, `logs\bot.err.log`. Health-check: `http://127.0.0.1:8080/health` → `OK`.
+- База данных не меняется: всё в Supabase (`DATABASE_URL`), поэтому подписки, ивенты и статистика сохраняются при любой смене хостинга.
+- Ограничение: ПК должен быть включён и не уходить в сон, иначе бот не отвечает.
+- GitHub Actions **отключён** (`disabled_manually`), Fly-машина остановлена — второй копии нет, `TelegramConflictError` не возникает.
 
 Ниже сохранена историческая схема на GitHub Actions (сейчас выключена).
 
