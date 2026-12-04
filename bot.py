@@ -252,6 +252,19 @@ def frozen_emoji() -> str:
     return f'<tg-emoji emoji-id="{config.FROZEN_EMOJI_ID}">❄️</tg-emoji>'
 
 
+async def safe_answer(cb: types.CallbackQuery, *args, **kwargs):
+    """Ответ на callback, который не роняет обработчик, если query устарел.
+
+    После зависания/перезапуска Telegram отвечает «query is too old», и
+    обычный cb.answer() бросает исключение — тогда меню не открывается.
+    Здесь ошибку глотаем: главное — показать пользователю новый экран.
+    """
+    try:
+        await cb.answer(*args, **kwargs)
+    except Exception as e:
+        log.debug("callback answer skipped: %s", e)
+
+
 async def show_step(cb: types.CallbackQuery, text: str, markup: InlineKeyboardMarkup,
                     parse_mode: str = "HTML"):
     """Редактирует меню на месте. Если нельзя — удаляет старое и шлёт новое."""
@@ -621,9 +634,9 @@ async def auto_accept_join_request(request: types.ChatJoinRequest):
 @dp.callback_query(F.data.startswith("rollback_sub:"))
 async def rollback_sub_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     parts = cb.data.split(":")
     if len(parts) != 3:
         return
@@ -634,7 +647,7 @@ async def rollback_sub_cb(cb: types.CallbackQuery):
     expires_at = parts[2]
     sub_row = db.get_subscription(user_id)
     if not sub_row or sub_row[2] != expires_at:
-        await cb.answer("Подписка уже изменена или откачена.", show_alert=True)
+        await safe_answer(cb, "Подписка уже изменена или откачена.", show_alert=True)
         return
     await cb.message.edit_text(
         (cb.message.html_text or "") + "\n\n↩️ <b>Подтвердите откат выдачи подписки.</b>",
@@ -646,9 +659,9 @@ async def rollback_sub_cb(cb: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("rollback_confirm:"))
 async def rollback_confirm_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     parts = cb.data.split(":")
     if len(parts) != 3:
         return
@@ -659,7 +672,7 @@ async def rollback_confirm_cb(cb: types.CallbackQuery):
     expires_at = parts[2]
     sub_row = db.get_subscription(user_id)
     if not sub_row or sub_row[2] != expires_at:
-        await cb.answer("Подписка уже изменена или откачена.", show_alert=True)
+        await safe_answer(cb, "Подписка уже изменена или откачена.", show_alert=True)
         return
     db.remove_subscription(user_id)
     try:
@@ -675,7 +688,7 @@ async def rollback_confirm_cb(cb: types.CallbackQuery):
 
 @dp.callback_query(F.data == "rollback_no")
 async def rollback_no_cb(cb: types.CallbackQuery):
-    await cb.answer("Откат отменён.")
+    await safe_answer(cb, "Откат отменён.")
     try:
         await cb.message.edit_text(
             (cb.message.html_text or "").replace("\n\n↩️ <b>Подтвердите откат выдачи подписки.</b>", ""),
@@ -697,9 +710,9 @@ async def admin_cmd(message: types.Message):
 @dp.callback_query(F.data == "admin_panel")
 async def admin_panel_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
 
     markup = admin_panel_keyboard(is_owner(cb.from_user.id))
@@ -709,7 +722,7 @@ async def admin_panel_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "admin_add")
 async def admin_add_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id): return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     kb = InlineKeyboardBuilder()
     kb.button(text="По юзернейму", callback_data="admin_by:username:add")
@@ -722,7 +735,7 @@ async def admin_add_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "admin_remove")
 async def admin_remove_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id): return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     kb = InlineKeyboardBuilder()
     kb.button(text="По юзернейму", callback_data="admin_by:username:remove")
@@ -735,7 +748,7 @@ async def admin_remove_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data.startswith("admin_by:"))
 async def admin_by_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id): return
-    await cb.answer()
+    await safe_answer(cb)
     _, kind, action = cb.data.split(":")
     await state.update_data(target_kind=kind)
     await state.set_state(AdminForm.waiting_username_add if action == "add" else AdminForm.waiting_username_remove)
@@ -749,9 +762,9 @@ async def admin_by_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "admin_refresh_test")
 async def admin_refresh_test_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     await state.set_state(AdminForm.waiting_refresh_test)
     await show_step(
@@ -829,9 +842,9 @@ async def process_sub_days(cb: types.CallbackQuery, state: FSMContext):
     user_id = data.get("target_user_id")
     username = data.get("target_username")
     if not user_id or not username:
-        await cb.answer("Сначала укажи пользователя заново.", show_alert=True)
+        await safe_answer(cb, "Сначала укажи пользователя заново.", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
 
     new_exp = db.expiry_after_days(days)
     db.set_subscription(user_id, username, new_exp, "Premium")
@@ -881,9 +894,9 @@ async def process_remove_username(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "admin_remove_confirm")
 async def admin_remove_confirm_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     data = await state.get_data()
     await state.clear()
     uid = data.get("remove_user_id")
@@ -900,9 +913,9 @@ async def admin_remove_confirm_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "admin_remove_no")
 async def admin_remove_no_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer("Отмена.")
+    await safe_answer(cb, "Отмена.")
     await state.clear()
     await cb.message.edit_text("Отмена — подписка не тронута.", reply_markup=back_keyboard("admin_panel"))
 
@@ -928,18 +941,18 @@ def trim_text(text: str, limit: int = 3900) -> str:
 @dp.callback_query(F.data == "admin_stats")
 async def admin_stats_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await show_step(cb, stats_main_text(), stats_menu_keyboard(), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "back_to_stats")
 async def back_to_stats_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await show_step(cb, stats_main_text(), stats_menu_keyboard(), parse_mode="HTML")
 
 
@@ -1018,10 +1031,10 @@ def stats_menu_keyboard() -> InlineKeyboardMarkup:
 @dp.callback_query(F.data.startswith("stats_subs:"))
 async def stats_subs_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
     kind = cb.data.split(":", 1)[1]
-    await cb.answer()
+    await safe_answer(cb)
 
     subs = db.get_all_subscriptions()
     if kind == "premium":
@@ -1046,9 +1059,9 @@ async def stats_subs_cb(cb: types.CallbackQuery):
 @dp.callback_query(F.data == "stats_users")
 async def stats_users_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     users = db.get_all_bot_users()
     lines = ["👥 <b>Пользователи бота</b>", f"Всего: <b>{len(users)}</b>", "━━━━━━━━━━━━━━━━━━"]
     if not users:
@@ -1062,9 +1075,9 @@ async def stats_users_cb(cb: types.CallbackQuery):
 @dp.callback_query(F.data == "stats_groups")
 async def stats_groups_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     groups = db.get_known_groups()
     lines = ["💬 <b>Группы с ботом</b>", f"Всего: <b>{len(groups)}</b>", "━━━━━━━━━━━━━━━━━━"]
     if not groups:
@@ -1078,9 +1091,9 @@ async def stats_groups_cb(cb: types.CallbackQuery):
 @dp.callback_query(F.data == "stats_payments")
 async def stats_payments_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     stats = db.get_payment_stats()
     lines = [
         "💰 <b>Оплаты</b>",
@@ -1118,9 +1131,9 @@ async def stats_payments_cb(cb: types.CallbackQuery):
 @dp.callback_query(F.data == "admin_all_events")
 async def admin_all_events_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
 
     events = db.get_user_events(0, include_all=True)
     kb = InlineKeyboardBuilder()
@@ -1149,9 +1162,9 @@ async def back_to_admin_events_cb(cb: types.CallbackQuery):
 @dp.callback_query(F.data == "admin_cancel_all_events")
 async def admin_cancel_all_events_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     active = len(db.get_all_active_events())
     scheduled = len(db.get_scheduled_events())
@@ -1172,9 +1185,9 @@ async def admin_cancel_all_events_cb(cb: types.CallbackQuery, state: FSMContext)
 @dp.callback_query(F.data == "admin_cancel_all_events_confirm")
 async def admin_cancel_all_events_confirm_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     count = db.deactivate_all_events()
     await show_step(
@@ -1187,7 +1200,7 @@ async def admin_cancel_all_events_confirm_cb(cb: types.CallbackQuery, state: FSM
 @dp.callback_query(F.data == "admin_remove_all")
 async def admin_remove_all_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id): return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     kb = InlineKeyboardBuilder()
     kb.button(text="Да, забрать у всех", callback_data="admin_remove_all_confirm")
@@ -1199,7 +1212,7 @@ async def admin_remove_all_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "admin_remove_all_confirm")
 async def admin_remove_all_confirm_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id): return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     count = db.remove_all_subscriptions()
     await show_step(
@@ -1245,9 +1258,9 @@ async def notify_subscriptions_frozen():
 @dp.callback_query(F.data == "admin_freeze_all")
 async def admin_freeze_all_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     if db.subscriptions_frozen():
         await show_step(
             cb,
@@ -1297,9 +1310,9 @@ async def notify_subscriptions_unfrozen():
 @dp.callback_query(F.data == "admin_unfreeze_all")
 async def admin_unfreeze_all_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     if not db.subscriptions_frozen():
         await show_step(cb, "Подписки и так не заморожены.", back_keyboard("admin_panel"))
         return
@@ -1317,9 +1330,9 @@ async def admin_unfreeze_all_cb(cb: types.CallbackQuery):
 @dp.callback_query(F.data == "admin_add_admin")
 async def admin_add_admin_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_owner(cb.from_user.id):
-        await cb.answer("Только владелец может добавлять админов!", show_alert=True)
+        await safe_answer(cb, "Только владелец может добавлять админов!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     await state.set_state(AdminForm.waiting_admin_target)
     await show_step(cb, "Введи <b>юзернейм</b> или <b>ID</b> нового админа:", back_keyboard("admin_panel"))
@@ -1364,7 +1377,7 @@ async def changesub_cmd(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "admin_changesub")
 async def admin_changesub_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id): return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     await state.set_state(AdminForm.waiting_change_target)
     await show_step(cb, "Введи <b>юзернейм</b> или <b>ID</b> пользователя:", back_keyboard("admin_panel"))
@@ -1425,7 +1438,7 @@ async def changesub_days(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "admin_free_all")
 async def admin_free_all_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id): return
-    await cb.answer()
+    await safe_answer(cb)
     subs = db.get_all_subscriptions()
     new_exp = db.expiry_after_days(1)
     count = 0
@@ -1443,27 +1456,27 @@ async def admin_free_all_cb(cb: types.CallbackQuery):
 @dp.callback_query(F.data == "admin_ban_events")
 async def admin_ban_events_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
     db.set_setting("events_banned", "1")
-    await cb.answer("Новые ивенты запрещены (кроме владельца).", show_alert=True)
+    await safe_answer(cb, "Новые ивенты запрещены (кроме владельца).", show_alert=True)
 
 
 @dp.callback_query(F.data == "admin_unban_events")
 async def admin_unban_events_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
     db.set_setting("events_banned", "0")
-    await cb.answer("Создание ивентов снова разрешено.", show_alert=True)
+    await safe_answer(cb, "Создание ивентов снова разрешено.", show_alert=True)
 
 
 @dp.callback_query(F.data == "admin_broadcast")
 async def admin_broadcast_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.set_state(AdminForm.waiting_broadcast)
     await show_step(
         cb,
@@ -1517,7 +1530,7 @@ def tariff_keyboard(target_id: int = 0) -> InlineKeyboardMarkup:
 
 @dp.callback_query(F.data == "buy_sub")
 async def buy_sub_menu(cb: types.CallbackQuery):
-    await cb.answer()
+    await safe_answer(cb)
     db.register_user(cb.from_user.id, cb.from_user.username or cb.from_user.first_name)
 
     # tariff_keyboard() возвращает готовую разметку — добавлять кнопки в неё нельзя.
@@ -1541,7 +1554,7 @@ async def buy_sub_menu(cb: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("pay:"))
 async def process_payment(cb: types.CallbackQuery):
-    await cb.answer()
+    await safe_answer(cb)
     parts = cb.data.split(":")
     days = int(parts[1])
     stars = int(parts[2])
@@ -1558,7 +1571,7 @@ async def process_payment(cb: types.CallbackQuery):
             prices=[LabeledPrice(label="Подписка", amount=stars)],
         )
     except Exception as e:
-        await cb.answer(f"Ошибка при создании счёта: {e}", show_alert=True)
+        await safe_answer(cb, f"Ошибка при создании счёта: {e}", show_alert=True)
 
 
 @dp.pre_checkout_query()
@@ -1870,16 +1883,16 @@ def botinfo_keyboard() -> InlineKeyboardMarkup:
 async def _grant_test_sub(cb: types.CallbackQuery):
     user_id = cb.from_user.id
     if has_active_sub(user_id):
-        await cb.answer("У вас уже есть активная подписка!", show_alert=True)
+        await safe_answer(cb, "У вас уже есть активная подписка!", show_alert=True)
         return
     if ever_had_sub(user_id):
-        await cb.answer("Вы уже брали подписку ранее!", show_alert=True)
+        await safe_answer(cb, "Вы уже брали подписку ранее!", show_alert=True)
         return
     username = cb.from_user.username or cb.from_user.first_name
     new_exp = db.expiry_after_days(1)
     db.set_subscription(user_id, username, new_exp, "Тестовая")
     db.register_user(user_id, username)
-    await cb.answer("✅ Вам выдана тестовая подписка на 1 день!", show_alert=True)
+    await safe_answer(cb, "✅ Вам выдана тестовая подписка на 1 день!", show_alert=True)
     text, markup = main_menu(user_id, f"@{username}" if cb.from_user.username else username)
     # Редактируем то же сообщение, а не удаляем его — иначе ответ может не дойти.
     await show_step(cb, text, markup)
@@ -1899,7 +1912,7 @@ async def check_botinfo_sub_cb(cb: types.CallbackQuery):
 
 @dp.callback_query(F.data == "extend_sub")
 async def extend_sub_cb(cb: types.CallbackQuery, state: FSMContext):
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     kb = InlineKeyboardBuilder()
     kb.button(text="Продлить себе", callback_data="pay_self:extend", icon_custom_emoji_id=config.EMOJI["gem"])
@@ -1912,14 +1925,14 @@ async def extend_sub_cb(cb: types.CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "pay_self:extend")
 async def pay_self_cb(cb: types.CallbackQuery, state: FSMContext):
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     await show_step(cb, f'{emoji("gem")} <b>Продлить себе</b>\n\nВыбери срок:', tariff_keyboard(0))
 
 
 @dp.callback_query(F.data.startswith("sub_other:"))
 async def sub_other_cb(cb: types.CallbackQuery, state: FSMContext):
-    await cb.answer()
+    await safe_answer(cb)
     await state.update_data(sub_mode=cb.data.split(":", 1)[1])
     await state.set_state(SubForm.waiting_target_username)
     await show_step(
@@ -1953,10 +1966,10 @@ async def my_sub_cb(cb: types.CallbackQuery):
         sub = db.get_subscription(user_id)
 
     if not is_admin(user_id) and (not sub or not has_active_sub(user_id)):
-        await cb.answer("У вас нет активной подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет активной подписки!", show_alert=True)
         return
     if not sub:
-        await cb.answer("У вас нет активной подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет активной подписки!", show_alert=True)
         return
         
     days, hours = db.get_subscription_time_left(user_id)
@@ -1972,7 +1985,7 @@ async def my_sub_cb(cb: types.CallbackQuery):
     elif frozen:
         exp_date = f"заморожена ❄️ (после разморозки — {exp_date})"
 
-    await cb.answer(
+    await safe_answer(cb, 
         f"💎 Ваша подписка\n"
         f"Тип подписки: {sub_type}\n"
         f"Осталось: {days} дней {hours} часов\n"
@@ -1983,7 +1996,7 @@ async def my_sub_cb(cb: types.CallbackQuery):
 
 @dp.callback_query(F.data == "back_to_main")
 async def back_to_main_cb(cb: types.CallbackQuery, state: FSMContext):
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
 
     user_id = cb.from_user.id
@@ -1998,12 +2011,12 @@ async def back_to_main_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "create_event")
 async def create_event_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
     if events_banned() and not is_owner(cb.from_user.id):
         await show_creation_error(cb, EVENT_BAN_TEXT)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     await state.set_state(EventForm.choosing_type)
     await show_step(cb, f'{emoji("gear")} <b>Создание ивента</b>\n\nВыбери тип ивента:', event_type_keyboard())
@@ -2012,9 +2025,9 @@ async def create_event_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "back_to_events")
 async def back_to_events_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     await show_step(cb, f'{emoji("gear")} <b>Создание ивента</b>\n\nВыбери тип ивента:', event_type_keyboard())
 
@@ -2022,9 +2035,9 @@ async def back_to_events_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "event_type:bump")
 async def event_type_bump_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     await state.update_data(event_type="bump")
     await state.set_state(EventForm.choosing_time)
@@ -2034,9 +2047,9 @@ async def event_type_bump_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "event_type:gift")
 async def event_type_gift_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     await state.update_data(event_type="gift")
     await state.set_state(EventForm.entering_chance)
@@ -2105,9 +2118,9 @@ async def process_exceptions(message: types.Message, state: FSMContext):
 @dp.callback_query(EventForm.entering_exceptions, F.data == "exceptions_skip")
 async def exceptions_skip_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     data = await state.get_data()
     await state.update_data(allowed_users=[])
     await state.set_state(EventForm.choosing_publish)
@@ -2118,14 +2131,14 @@ async def exceptions_skip_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "gift_publish:now")
 async def gift_publish_now_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
     data = await state.get_data()
     if is_owner(cb.from_user.id) and not await owner_chat_allowed(cb.from_user.id, data["chat_id"]):
         await state.clear()
-        await cb.answer("❌ Это не ваш канал. Публикация ивента запрещена.", show_alert=True)
+        await safe_answer(cb, "❌ Это не ваш канал. Публикация ивента запрещена.", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     reason = creation_block_reason(cb.from_user.id, data["chat_id"], "gift")
     if reason:
         await state.clear()
@@ -2163,9 +2176,9 @@ async def gift_publish_now_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "gift_publish:later")
 async def gift_publish_later_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.set_state(EventForm.choosing_publish)
     await show_step(cb, "Через сколько минут опубликовать ивент?", publish_delay_keyboard("gift_delay"))
 
@@ -2173,9 +2186,9 @@ async def gift_publish_later_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data.startswith("gift_delay:"))
 async def gift_delay_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     value = cb.data.split(":", 1)[1]
     if value == "custom":
         await state.set_state(EventForm.entering_delay)
@@ -2264,10 +2277,10 @@ async def _schedule_gift(source, state: FSMContext, minutes: int):
 @dp.callback_query(F.data.startswith("time:"))
 async def choose_time(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
     # Отвечаем на нажатие сразу, иначе StaticGram/Telegram «залипает» кнопка.
-    await cb.answer()
+    await safe_answer(cb)
 
     value = cb.data.split(":", 1)[1]
     if value == "custom":
@@ -2319,12 +2332,12 @@ async def group_chosen(cb: types.CallbackQuery, state: FSMContext):
                 msg = ("❌ Это не ваш канал. Ивенты можно создавать только там, "
                        "где вы admin/creator." if is_owner(cb.from_user.id)
                        else "❌ Вы не являетесь администратором этой группы!")
-                await cb.answer(msg, show_alert=True)
+                await safe_answer(cb, msg, show_alert=True)
                 return
         except Exception as e:
-            await cb.answer(f"❌ Ошибка проверки прав: {e}", show_alert=True)
+            await safe_answer(cb, f"❌ Ошибка проверки прав: {e}", show_alert=True)
             return
-    await cb.answer()
+    await safe_answer(cb)
 
     try:
         chat = await bot.get_chat(chat_id)
@@ -2367,14 +2380,14 @@ async def finalize_event(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "bump_publish:now")
 async def bump_publish_now_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
     data = await state.get_data()
     if is_owner(cb.from_user.id) and not await owner_chat_allowed(cb.from_user.id, data["chat_id"]):
         await state.clear()
-        await cb.answer("❌ Это не ваш канал. Публикация ивента запрещена.", show_alert=True)
+        await safe_answer(cb, "❌ Это не ваш канал. Публикация ивента запрещена.", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     reason = creation_block_reason(cb.from_user.id, data["chat_id"], "bump")
     if reason:
         await state.clear()
@@ -2410,9 +2423,9 @@ async def bump_publish_now_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "bump_publish:later")
 async def bump_publish_later_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await state.set_state(EventForm.choosing_publish)
     await show_step(cb, "Через сколько минут опубликовать ивент?", publish_delay_keyboard("bump_delay"))
 
@@ -2420,9 +2433,9 @@ async def bump_publish_later_cb(cb: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data.startswith("bump_delay:"))
 async def bump_delay_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id) and not has_active_sub(cb.from_user.id):
-        await cb.answer("У вас нет подписки!", show_alert=True)
+        await safe_answer(cb, "У вас нет подписки!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     value = cb.data.split(":", 1)[1]
     if value == "custom":
         await state.set_state(EventForm.entering_delay)
@@ -2433,13 +2446,13 @@ async def bump_delay_cb(cb: types.CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "noop")
 async def noop_cb(cb: types.CallbackQuery):
-    await cb.answer("Сначала добавь бота в группу (и дай ему админку)!", show_alert=True)
+    await safe_answer(cb, "Сначала добавь бота в группу (и дай ему админку)!", show_alert=True)
 
 
 # --- МОИ ИВЕНТЫ ---
 @dp.callback_query(F.data == "my_events")
 async def my_events_cb(cb: types.CallbackQuery, state: FSMContext):
-    await cb.answer()
+    await safe_answer(cb)
     await state.clear()
     events = db.get_user_events(cb.from_user.id, include_all=False)
     kb = InlineKeyboardBuilder()
@@ -2464,7 +2477,7 @@ async def back_to_my_events_cb(cb: types.CallbackQuery, state: FSMContext):
 async def open_event_controls(cb: types.CallbackQuery, ref: int, back_data: str):
     event = get_event_by_ref(ref)
     if not event or not can_manage_event(cb.from_user.id, event):
-        await cb.answer("Ивент не найден или нет прав.", show_alert=True)
+        await safe_answer(cb, "Ивент не найден или нет прав.", show_alert=True)
         return
     await show_step(
         cb,
@@ -2483,16 +2496,16 @@ async def open_event_controls(cb: types.CallbackQuery, ref: int, back_data: str)
 
 @dp.callback_query(F.data.startswith("my_event:"))
 async def my_event_cb(cb: types.CallbackQuery):
-    await cb.answer()
+    await safe_answer(cb)
     await open_event_controls(cb, int(cb.data.split(":")[1]), "back_to_my_events")
 
 
 @dp.callback_query(F.data.startswith("admin_event:"))
 async def admin_event_cb(cb: types.CallbackQuery):
     if not is_admin(cb.from_user.id):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await open_event_controls(cb, int(cb.data.split(":")[1]), "back_to_admin_events")
 
 
@@ -2502,9 +2515,9 @@ async def event_cancel_cb(cb: types.CallbackQuery):
     ref = int(cb.data.split(":")[1])
     event = get_event_by_ref(ref)
     if not can_manage_event(cb.from_user.id, event):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     await cb.message.edit_text(
         f'🛑 <b>Отменить Ивент #{event["id"]}?</b>\nПобедитель и прогресс будут сброшены.',
         parse_mode="HTML",
@@ -2517,9 +2530,9 @@ async def event_cancel_yes_cb(cb: types.CallbackQuery):
     ref = int(cb.data.split(":")[1])
     event = get_event_by_ref(ref)
     if not can_manage_event(cb.from_user.id, event):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
-    await cb.answer()
+    await safe_answer(cb)
     db.deactivate_event(event["chat_id"], event["id"])
     await cb.message.edit_text(
         "🛑 <b>Ивент отменён.</b>\n\nЧтобы запустить новый, нажми «Назад».",
@@ -2529,7 +2542,7 @@ async def event_cancel_yes_cb(cb: types.CallbackQuery):
 
 @dp.callback_query(F.data == "event_cancel_no")
 async def event_cancel_no_cb(cb: types.CallbackQuery):
-    await cb.answer("Отмена — ивент работает.")
+    await safe_answer(cb, "Отмена — ивент работает.")
     await cb.message.edit_text(
         "Ивент не отменён.", reply_markup=back_keyboard("back_to_my_events"),
     )
@@ -2540,13 +2553,13 @@ async def event_restart_cb(cb: types.CallbackQuery):
     ref = int(cb.data.split(":")[1])
     event = get_event_by_ref(ref)
     if not can_manage_event(cb.from_user.id, event):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
     if not event:
-        await cb.answer("Ивент не найден.", show_alert=True)
+        await safe_answer(cb, "Ивент не найден.", show_alert=True)
         return
     if not await owner_chat_allowed(cb.from_user.id, event["chat_id"]):
-        await cb.answer("❌ Это не ваш канал. Перезапуск ивента запрещён.", show_alert=True)
+        await safe_answer(cb, "❌ Это не ваш канал. Перезапуск ивента запрещён.", show_alert=True)
         return
     # При глобальном бане можно перезапустить текущий ивент, но не создавать новый.
     allow_ban = bool(event["active"] or event.get("publish_at"))
@@ -2557,7 +2570,7 @@ async def event_restart_cb(cb: types.CallbackQuery):
     if reason:
         await show_creation_error(cb, reason)
         return
-    await cb.answer()
+    await safe_answer(cb)
 
     # Старая строка должна стать неактивной: иначе в чате останутся два активных ивента.
     db.deactivate_event(event["chat_id"], event["id"])
@@ -2572,7 +2585,7 @@ async def event_restart_cb(cb: types.CallbackQuery):
         await bot.send_message(event["chat_id"], f"{prefix} {event['event_text']}".strip(), parse_mode="HTML")
     except Exception as e:
         db.deactivate_event(event["chat_id"], event_id)
-        await cb.answer(f"Не удалось перезапустить: {e}", show_alert=True)
+        await safe_answer(cb, f"Не удалось перезапустить: {e}", show_alert=True)
         return
 
     await send_event_controls(
@@ -2590,7 +2603,7 @@ async def event_status_cb(cb: types.CallbackQuery):
     ref = int(cb.data.split(":")[1])
     event = get_event_by_ref(ref)
     if not can_manage_event(cb.from_user.id, event):
-        await cb.answer("У вас нет прав!", show_alert=True)
+        await safe_answer(cb, "У вас нет прав!", show_alert=True)
         return
     if not event or not event["active"]:
         if event and event.get("publish_at"):
@@ -2616,7 +2629,7 @@ async def event_status_cb(cb: types.CallbackQuery):
     else:
         text = "✅ Статус: активен (ожидание первого сообщения)"
 
-    await cb.answer(text[:200], show_alert=True)
+    await safe_answer(cb, text[:200], show_alert=True)
 
 
 # --- ЛОГИКА ПЕРЕБИВА В ГРУППЕ ---
@@ -2724,7 +2737,7 @@ async def check_time_callback(cb: types.CallbackQuery):
     event = get_event_by_ref(ref)
 
     if not event or not event["active"] or not event["leader_id"] or not db.effective_deadline(event):
-        await cb.answer("Ивент завершен или лидер еще не определен.", show_alert=True)
+        await safe_answer(cb, "Ивент завершен или лидер еще не определен.", show_alert=True)
         return
 
     left = db.remaining_seconds(event)
@@ -2742,7 +2755,7 @@ async def check_time_callback(cb: types.CallbackQuery):
         if match:
             leader_name = f"@{match.group(1)}"
             
-    await cb.answer(f"⏳ Осталось {time_str}\n👑 Лидирует: {leader_name}", show_alert=True)
+    await safe_answer(cb, f"⏳ Осталось {time_str}\n👑 Лидирует: {leader_name}", show_alert=True)
 
 
 # --- НАПОМИНАНИЯ О КОНЦЕ ПОДПИСКИ ---

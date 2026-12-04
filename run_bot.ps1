@@ -12,6 +12,15 @@ New-Item -ItemType Directory -Force $logDir | Out-Null
 Set-Location $root
 $env:PYTHONUNBUFFERED = '1'
 
+function Test-Health {
+    try {
+        $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8080/health' -TimeoutSec 6
+        return ($r.StatusCode -eq 200)
+    } catch {
+        return $false
+    }
+}
+
 while ($true) {
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $out   = Join-Path $logDir ("bot_$stamp.out.log")
@@ -26,12 +35,18 @@ while ($true) {
         Start-Sleep -Seconds 15
         if ($p.HasExited) { break }
 
-        $code = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 6 http://127.0.0.1:8080/health 2>$null)
-        if ($code -eq '200') {
+        $ok = Test-Health
+        if (-not $ok) {
+            # Повторная проверка через 2 секунды: одиночный сбой сети
+            # не должен считаться зависанием.
+            Start-Sleep -Seconds 2
+            $ok = Test-Health
+        }
+        if ($ok) {
             $fails = 0
         } else {
             $fails++
-            Add-Content -Path $loopLog -Value ("=== $stamp health fail $fails (code=$code) ===")
+            Add-Content -Path $loopLog -Value ("=== $stamp health fail $fails ===")
             if ($fails -ge 4) {
                 Add-Content -Path $loopLog -Value ("=== $stamp health dead, restart ===")
                 & taskkill.exe /PID $p.Id /T /F | Out-Null

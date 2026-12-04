@@ -115,9 +115,18 @@ PG_KWARGS = dict(
 
 
 def _pg_connection():
-    global _PG_CONN
+    global _PG_CONN, _PG_QUERY_COUNT
     if _PG_CONN is None or _PG_CONN.closed:
         _PG_CONN = psycopg.connect(DATABASE_URL, **PG_KWARGS)
+        # Жёсткий таймаут на запрос: лучше ошибка через 15 секунд, чем
+        # зависший event loop на все 2 минуты серверного statement_timeout.
+        try:
+            init = _PG_CONN.cursor()
+            init.execute("SET statement_timeout = 15000")
+            init.close()
+        except Exception:
+            pass
+        _PG_QUERY_COUNT = 1
     elif _PG_CONN.info.transaction_status == psycopg.pq.TransactionStatus.INERROR:
         _PG_CONN.rollback()
     return _PG_CONN
