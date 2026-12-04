@@ -1638,7 +1638,7 @@ async def start_private(message: types.Message):
     username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
     db.register_user(user_id, message.from_user.username or message.from_user.first_name)
     text, markup = main_menu(user_id, username)
-    count = min(_start_command_count(message.text or ""), 10)
+    count = max(1, min(_start_command_count(message.text or ""), 10))
     for _ in range(count):
         await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
