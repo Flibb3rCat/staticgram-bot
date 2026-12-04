@@ -1632,7 +1632,7 @@ def _start_command_count(text: str) -> int:
     return 0
 
 
-@dp.message(F.chat.type == "private", F.text.regexp(r"(?i)/start"))
+@dp.message(F.chat.type == "private", F.text.func(lambda t: _start_command_count(t) > 0))
 async def start_private(message: types.Message):
     user_id = message.from_user.id
     username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
