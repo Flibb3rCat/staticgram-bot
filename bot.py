@@ -1615,32 +1615,13 @@ def main_menu(user_id: int, username: str):
     return text, kb.as_markup()
 
 
-def _start_command_count(text: str) -> int:
-    t = (text or "").strip()
-    if not t:
-        return 0
-    # "/start/start/start" (склеенные команды)
-    glued = re.findall(r'(?i)/start(?:@[a-z0-9_]+)?', t)
-    if glued and re.fullmatch(r'(?i)(?:/start(?:@[a-z0-9_]+)?)+', t):
-        return len(glued)
-    # "/start /start /start" или обычный "/start ..."
-    parts = t.split()
-    if parts and all(re.fullmatch(r'(?i)/start(?:@[a-z0-9_]+)?', p) for p in parts):
-        return len(parts)
-    if re.match(r'(?i)^/start(?:@[a-z0-9_]+)?(?:\s|$)', t):
-        return 1
-    return 0
-
-
-@dp.message(F.chat.type == "private", F.text.func(lambda t: _start_command_count(t) > 0))
+@dp.message(F.chat.type == "private", CommandStart())
 async def start_private(message: types.Message):
     user_id = message.from_user.id
     username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
     db.register_user(user_id, message.from_user.username or message.from_user.first_name)
     text, markup = main_menu(user_id, username)
-    count = max(1, min(_start_command_count(message.text or ""), 10))
-    for _ in range(count):
-        await message.answer(text, reply_markup=markup, parse_mode="HTML")
+    await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
 def _norm_wassup(text: str) -> str:
