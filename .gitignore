@@ -8,6 +8,7 @@ bot.db.bak
 bot.py.bak
 db.py.bak
 backups/
+*.zip
 
 .venv/
 venv/

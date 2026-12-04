@@ -1,6 +1,20 @@
-# Деплой бота: GitHub Actions + Supabase PostgreSQL
+# Деплой бота
 
-Схема: **Supabase Cron → GitHub Actions → Supabase PostgreSQL**. Всё бесплатно, без карты. Бот работает через long polling, поэтому ему не нужен публичный адрес или вебхук — нужен только запущенный процесс с доступом в интернет.
+Бот работает через long polling, поэтому публичный адрес или вебхук не нужен — только постоянно запущенный процесс с доступом в интернет. База данных всегда в Supabase PostgreSQL (`DATABASE_URL`).
+
+## Текущий хостинг: Fly.io (активно)
+
+- App: `staticgram-bestevent`, регион `ams`, 1 машина `shared-cpu-1x / 256 MB`.
+- Образ собирается из `Dockerfile` (запуск `python bot.py`), конфиг — `fly.toml`.
+- Секреты: `BOT_TOKEN`, `DATABASE_URL`, `STATICGRAM_API_BASE` (проверка: `fly secrets list -a staticgram-bestevent`).
+- GitHub Actions **отключён** (`gh workflow list --all` → `disabled_manually`), чтобы не было `TelegramConflictError` при long polling.
+- Логи: `fly logs -a staticgram-bestevent`; статус: `fly status -a staticgram-bestevent`.
+- Деплой после изменений: `fly deploy --ha=false --now --depot=false` (Depot-билдер иногда рвёт соединение; локальный Docker не нужен).
+- Обновить секрет: `fly secrets set KEY=value -a staticgram-bestevent` (машина перезапустится).
+- Остановленную машину поднять: `fly machine start <id> -a staticgram-bestevent` или `fly deploy`.
+- Лимиты: без карты — стартовый кредит, затем машину приостанавливают. С картой — $5 usage в месяц; одна машина ~$2/мес, то есть фактически $0, пока расход меньше $5.
+
+Ниже сохранена историческая схема на GitHub Actions (сейчас выключена).
 
 ## Текущее состояние
 
