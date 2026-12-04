@@ -26,13 +26,13 @@ while ($true) {
         Start-Sleep -Seconds 15
         if ($p.HasExited) { break }
 
-        $health = (& curl.exe -s --max-time 6 http://127.0.0.1:8080/health 2>$null)
-        if ($health -eq 'OK') {
+        $code = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 6 http://127.0.0.1:8080/health 2>$null)
+        if ($code -eq '200') {
             $fails = 0
         } else {
             $fails++
-            Add-Content -Path $loopLog -Value ("=== $stamp health fail $fails ===")
-            if ($fails -ge 3) {
+            Add-Content -Path $loopLog -Value ("=== $stamp health fail $fails (code=$code) ===")
+            if ($fails -ge 4) {
                 Add-Content -Path $loopLog -Value ("=== $stamp health dead, restart ===")
                 & taskkill.exe /PID $p.Id /T /F | Out-Null
                 Start-Sleep -Seconds 2

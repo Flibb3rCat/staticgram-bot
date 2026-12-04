@@ -96,6 +96,9 @@ PAYMENT_ID_COL = "id BIGSERIAL PRIMARY KEY" if USE_PG else "id INTEGER PRIMARY K
 # запрос, весь event loop бота встаёт — кнопки отвечают через 5 секунд.
 # Держим одно соединение и переподключаем только при обрыве.
 _PG_CONN = None
+# Пулер Supabase на этом канале стабильно рвёт соединение на 5-м запросе.
+# Переподключаемся заранее после 4 запросов, чтобы не ловить обрыв.
+_PG_QUERY_COUNT = 0
 
 # Сетевые таймауты: если пулер перестал отвечать, соединение оборвётся само,
 # а не зависнет навсегда и не заморозит весь event loop.
@@ -121,13 +124,14 @@ def _pg_connection():
 
 
 def _reset_pg_connection():
-    global _PG_CONN
+    global _PG_CONN, _PG_QUERY_COUNT
     if _PG_CONN is not None:
         try:
             _PG_CONN.close()
         except Exception:
             pass
     _PG_CONN = None
+    _PG_QUERY_COUNT = 0
 
 
 class _SharedCursor:
@@ -137,11 +141,19 @@ class _SharedCursor:
         self._cur = _pg_connection().cursor()
 
     def execute(self, sql, params=None):
+        global _PG_QUERY_COUNT
         for attempt in range(2):
             try:
+                # Проактивно меняем соединение до «смертельного» 5-го запроса.
+                if _PG_QUERY_COUNT >= 4:
+                    _reset_pg_connection()
+                    self._cur = _pg_connection().cursor()
                 if params is None:
-                    return self._cur.execute(sql)
-                return self._cur.execute(sql, params)
+                    result = self._cur.execute(sql)
+                else:
+                    result = self._cur.execute(sql, params)
+                _PG_QUERY_COUNT += 1
+                return result
             except psycopg.OperationalError:
                 if attempt:
                     raise
