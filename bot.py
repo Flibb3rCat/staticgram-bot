@@ -1694,9 +1694,21 @@ def main_menu(user_id: int, username: str):
 async def start_private(message: types.Message):
     user_id = message.from_user.id
     username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
-    db.register_user(user_id, message.from_user.username or message.from_user.first_name)
-    text, markup = main_menu(user_id, username)
-    await message.answer(text, reply_markup=markup, parse_mode="HTML")
+    try:
+        db.register_user(user_id, message.from_user.username or message.from_user.first_name)
+    except Exception as e:
+        log.exception("start register_user failed: %s", e)
+    try:
+        text, markup = main_menu(user_id, username)
+        await message.answer(text, reply_markup=markup, parse_mode="HTML")
+    except Exception as e:
+        log.exception("start_private send failed: %s", e)
+        try:
+            await message.answer(
+                "Привет! Бот на связи. Не удалось открыть меню, попробуй ещё раз."
+            )
+        except Exception as e2:
+            log.exception("start_private fallback failed: %s", e2)
 
 
 def _norm_wassup(text: str) -> str:

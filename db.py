@@ -97,14 +97,24 @@ PAYMENT_ID_COL = "id BIGSERIAL PRIMARY KEY" if USE_PG else "id INTEGER PRIMARY K
 # Держим одно соединение и переподключаем только при обрыве.
 _PG_CONN = None
 
+# Сетевые таймауты: если пулер перестал отвечать, соединение оборвётся само,
+# а не зависнет навсегда и не заморозит весь event loop.
+PG_KWARGS = dict(
+    prepare_threshold=None,
+    connect_timeout=10,
+    autocommit=True,
+    keepalives=1,
+    keepalives_idle=30,
+    keepalives_interval=10,
+    keepalives_count=3,
+    tcp_user_timeout=30000,
+)
+
 
 def _pg_connection():
     global _PG_CONN
     if _PG_CONN is None or _PG_CONN.closed:
-        _PG_CONN = psycopg.connect(
-            DATABASE_URL, prepare_threshold=None, connect_timeout=5,
-            autocommit=True,
-        )
+        _PG_CONN = psycopg.connect(DATABASE_URL, **PG_KWARGS)
     elif _PG_CONN.info.transaction_status == psycopg.pq.TransactionStatus.INERROR:
         _PG_CONN.rollback()
     return _PG_CONN
@@ -191,10 +201,7 @@ def init_db():
             for attempt in range(4):
                 conn = None
                 try:
-                    conn = psycopg.connect(
-                        DATABASE_URL, prepare_threshold=None,
-                        connect_timeout=10, autocommit=True,
-                    )
+                    conn = psycopg.connect(DATABASE_URL, **PG_KWARGS)
                     cur = conn.cursor()
                     cur.execute(sql)
                     return cur.fetchall() if fetch else None
