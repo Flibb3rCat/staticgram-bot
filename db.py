@@ -684,6 +684,22 @@ def deactivate_event(chat_id: int, event_id: int = None):
     conn.close()
 
 
+def deactivate_all_events():
+    """Отменяет все активные и запланированные ивенты. Возвращает их количество."""
+    conn = _connect()
+    c = conn.cursor()
+    _exec(
+        c,
+        "UPDATE events SET active=0, leader_id=NULL, leader_name=NULL, deadline=NULL, "
+        "leader_since=NULL, notified='[]', publish_at=NULL "
+        "WHERE active=1 OR publish_at IS NOT NULL",
+    )
+    count = c.rowcount if c.rowcount is not None and c.rowcount >= 0 else 0
+    conn.commit()
+    conn.close()
+    return count
+
+
 def add_known_group(chat_id: int, title: str):
     conn = _connect()
     c = conn.cursor()

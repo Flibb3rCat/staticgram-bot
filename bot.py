@@ -8,6 +8,7 @@ import random
 import html
 import math
 import shutil
+import socket
 import platform
 import datetime
 
@@ -531,6 +532,7 @@ def admin_panel_keyboard(owner: bool) -> InlineKeyboardMarkup:
     kb.button(text="Разрешить ивенты", callback_data="admin_unban_events", icon_custom_emoji_id=config.EMOJI["allow"])
     kb.button(text="Статистика", callback_data="admin_stats", icon_custom_emoji_id=config.EMOJI["gem"])
     kb.button(text="Все ивенты", callback_data="admin_all_events", icon_custom_emoji_id=config.EMOJI["gear"])
+    kb.button(text="Отменить все ивенты", callback_data="admin_cancel_all_events", icon_custom_emoji_id=config.EMOJI["cross"])
     if owner:
         kb.button(text="Добавить админа", callback_data="admin_add_admin", icon_custom_emoji_id=config.EMOJI["admin"])
     kb.button(text="Назад", callback_data="back_to_main", icon_custom_emoji_id=BACK_STICKER)
@@ -1144,6 +1146,44 @@ async def back_to_admin_events_cb(cb: types.CallbackQuery):
     await admin_all_events_cb(cb.model_copy(update={"data": "admin_all_events"}))
 
 
+@dp.callback_query(F.data == "admin_cancel_all_events")
+async def admin_cancel_all_events_cb(cb: types.CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+    await state.clear()
+    active = len(db.get_all_active_events())
+    scheduled = len(db.get_scheduled_events())
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Да, отменить все ивенты", callback_data="admin_cancel_all_events_confirm")
+    kb.button(text="Назад", callback_data="admin_panel", icon_custom_emoji_id=BACK_STICKER)
+    kb.adjust(1)
+    await show_step(
+        cb,
+        "⚠️ <b>Отменить все ивенты?</b>\n\n"
+        f"Активных: <b>{active}</b>\n"
+        f"Запланированных: <b>{scheduled}</b>\n\n"
+        "Победители и прогресс будут сброшены.",
+        kb.as_markup(),
+    )
+
+
+@dp.callback_query(F.data == "admin_cancel_all_events_confirm")
+async def admin_cancel_all_events_confirm_cb(cb: types.CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("У вас нет прав!", show_alert=True)
+        return
+    await cb.answer()
+    await state.clear()
+    count = db.deactivate_all_events()
+    await show_step(
+        cb,
+        f"🛑 <b>Все ивенты отменены.</b>\n\nОтменено: <b>{count}</b>",
+        back_keyboard("admin_panel"),
+    )
+
+
 @dp.callback_query(F.data == "admin_remove_all")
 async def admin_remove_all_cb(cb: types.CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id): return
@@ -1740,6 +1780,11 @@ async def ping_cmd(message: types.Message):
     )
 
     uptime_min = (time.monotonic() - _HOST_STARTED_AT) / 60
+    try:
+        host_name = socket.gethostname()
+    except Exception:
+        host_name = "неизвестно"
+    lines.append(f"🏷️ Узел: <b>{html.escape(host_name)}</b> · состояние: <b>✅ онлайн</b>")
     lines.append(f"🖥️ Хост бота: <b>{platform.system()} {platform.release()}</b>")
     lines.append(f"🐍 Python: <b>{platform.python_version()}</b>")
     lines.append(f"⏱️ Аптайм процесса: <b>{uptime_min:.1f} мин</b>")
