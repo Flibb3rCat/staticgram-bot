@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+venv
+__pycache__
+*.py[cod]
+*.log
+.env
+.env.*
+bot.db
+bot.db.bak
+bot.py.bak
+db.py.bak
+backups
+deploy_staticgram.zip
+*.zip
