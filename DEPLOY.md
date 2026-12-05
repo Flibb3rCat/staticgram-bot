@@ -4,15 +4,24 @@
 
 ## Текущий хостинг: локальный ПК (активно)
 
-Fly.io без карты больше не держит бота: триал останавливает машину через 5 минут (`Trial machine stopping. To run for longer than 5m0s, add a credit card`). Поэтому бот запущен прямо на этом ПК — бесплатно, без карты и без GitHub.
+Fly.io без карты **не держит бота дольше 5 минут**: 5 декабря 2026 машина `80ee54df514448` приложения `besteventbot` (новый аккаунт `nofeks.org@gmail.com`) остановилась с сообщением `Trial machine stopping. To run for longer than 5m0s, add a credit card`. Поэтому основной хостинг — этот ПК; Fly-приложение оставлено остановленным как запасной вариант (включится только после привязки карты).
 
-- Запуск: `run_bot.ps1` в корне проекта. Скрипт держит ровно один процесс и перезапускает его через 5 секунд после падения.
+- Запуск: `run_bot.ps1` в корне проекта. Скрипт держит ровно один процесс и перезапускает его при падении или зависании (watchdog по health).
 - Автозапуск: планировщик Windows, задача `StaticGramBot` (триггер «при входе пользователя»). Проверка: `Get-ScheduledTask -TaskName StaticGramBot`.
 - Вручную: `Start-ScheduledTask -TaskName StaticGramBot` / `Stop-ScheduledTask -TaskName StaticGramBot` (и завершить `python.exe` с `bot.py`).
-- Логи: `logs\bot.out.log`, `logs\bot.err.log`. Health-check: `http://127.0.0.1:8080/health` → `OK`.
+- Логи: `logs\bot_*.out.log`, `logs\bot_*.err.log`, `logs\loop.log`. Health-check: `http://127.0.0.1:8080/health` → `200 OK`.
+- Питание: при работе от сети отключены сон и гибернация (`powercfg /change standby-timeout-ac 0`, `hibernate-timeout-ac 0`), поэтому бот работает круглосуточно, пока ПК включён.
 - База данных не меняется: всё в Supabase (`DATABASE_URL`), поэтому подписки, ивенты и статистика сохраняются при любой смене хостинга.
-- Ограничение: ПК должен быть включён и не уходить в сон, иначе бот не отвечает.
+- Ограничение: при выключенном ПК бот не работает — нужен внешний хостинг.
 - GitHub Actions **отключён** (`disabled_manually`), Fly-машина остановлена — второй копии нет, `TelegramConflictError` не возникает.
+
+### Fly.io (запасной, сейчас остановлен)
+
+- Приложение: `besteventbot`, регион `ams`, аккаунт `nofeks.org@gmail.com` (организация `LALLALLALZLXV`).
+- Секреты заданы: `BOT_TOKEN`, `DATABASE_URL`, `STATICGRAM_API_BASE`, `PORT=8080`.
+- Деплой: `fly deploy --app besteventbot --ha=false --depot=false` (Depot-builder иногда падает с TLS-таймаутом, резервный remote builder работает).
+- Без карты Fly останавливает машину через 5 минут. После привязки карты запуск: `fly machine start 80ee54df514448 --app besteventbot`.
+- **Перед запуском Fly обязательно остановить локального бота** (`Stop-ScheduledTask -TaskName StaticGramBot` + завершить `python.exe` с `bot.py`), иначе два поллера дадут `409 Conflict`.
 
 Ниже сохранена историческая схема на GitHub Actions (сейчас выключена).
 
