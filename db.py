@@ -608,6 +608,16 @@ def get_all_events():
     return [_row_to_dict(r) for r in rows]
 
 
+def has_live_events() -> bool:
+    """True if any event is active or scheduled to be published."""
+    conn = _connect()
+    c = conn.cursor()
+    _exec(c, "SELECT 1 FROM events WHERE active=1 OR publish_at IS NOT NULL LIMIT 1")
+    row = c.fetchone()
+    conn.close()
+    return row is not None
+
+
 def get_scheduled_events():
     conn = _connect()
     c = conn.cursor()

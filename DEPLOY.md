@@ -128,3 +128,17 @@ Render требует верификацию личности/карту даж�
 - Между запусками возможны короткие паузы в ответах бота — это плата за бесплатный план без карты.
 - После простоя Telegram присылает накопленные сообщения пачкой; бот может упереться в `flood control`. В `bot.py` есть обработчик `@dp.error()`, который ждёт `retry_after` и повторяет запрос, поэтому ответы не теряются.
 - Подписки выдаются ровно на 24 часа с момента выдачи (`db.expiry_after_days`), время хранится в UTC и показывается как `ДД.ММ.ГГГГ ЧЧ:ММ UTC`. Старые записи вида `YYYY-MM-DD` продолжают действовать до 23:59 этого дня — `db.parse_expiry` их понимает.
+
+## Хостинг на Fly Sprites (текущий режим, без карты)
+
+- Спрайт `besteventbot` в организации `LALLALLALZLXV`, URL `https://besteventbot-b7hpo.sprites.app`, публичный `url-auth: public`.
+- Бот работает в **режиме webhook** (`WEBHOOK_URL`, `WEBHOOK_PATH` в `.env` спрайта): StaticGram сам будит спрайт запросом; простаивающий спрайт не тарифицируется, поэтому это единственный устойчивый бесплатный вариант без карты.
+- Секрет пути webhook хранится только в `.env` спрайта и в локальном `.env`; в репозиторий не попадает.
+- `WEBHOOK_URL` не задан → бот автоматически работает через long polling, как раньше (локальный запуск).
+- Пока есть активные или запланированные ивенты, `sprite_hold_loop()` держит спрайт через Tasks API (`PUT /v1/tasks/bot`, продление каждые 10 с), чтобы `timer_loop()` успел опубликовать ивенты. Когда живых ивентов нет, задача снимается и спрайт снова засыпает.
+- `db.has_live_events()` — проверка «есть ли активные/запланированные ивенты».
+- Служба внутри спрайта: `sprite-env services get bot` (cmd `/.sprite/bin/python3`, args `bot.py`, dir `/home/sprite/besteventbot`, http_port 8080, лог `/.sprite/logs/services/bot.log`).
+- Перезапуск: `sprite-env services restart bot --no-stream`; health: `curl http://127.0.0.1:8080/health` → `OK`.
+- Управление спрайтом извне — через Fly MCP (`https://mcp.fly.io`) или дашборд `https://fly.io/dashboard/lallallalzlxv/sprites/besteventbot`; прямой `api.sprites.dev` с домашней сети блокируется.
+- Локальная задача `StaticGramBot` **выключена**, Fly Machines приложение `besteventbot` остановлено. Одновременно должен работать только один поллер/webhook, иначе `409 Conflict`.
+

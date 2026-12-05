@@ -2924,17 +2924,19 @@ async def health_handler(request: web.Request):
     return web.Response(text="OK")
 
 
-async def start_health_server():
-    """Мини-сервер для Render/UptimeRobot: хост видит, что процесс жив."""
+async def start_health_server(webhook_path: str = ""):
     port = int(os.getenv("PORT", "8080"))
     app = web.Application()
     app.router.add_get("/", health_handler)
     app.router.add_get("/health", health_handler)
+    if webhook_path:
+        from aiogram.webhook.aiohttp_server import SimpleRequestHandler
+        SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path=webhook_path)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    log.info(f"Health-сервер запущен на порту {port}")
+    log.info(f"Health server started on port {port}")
     return runner
 
 
@@ -2957,11 +2959,53 @@ async def handle_error(event: ErrorEvent):
     return True
 
 
+async def sprite_hold_loop():
+    """Keep the Sprite awake only while events need the timer loop."""
+    sock = "/.sprite/api.sock"
+    log.info("sprite_hold: active")
+    if not os.path.exists(sock):
+        return
+    import aiohttp
+    held = False
+    while True:
+        try:
+            needed = db.has_live_events()
+        except Exception as e:
+            log.warning(f"sprite_hold db: {e}")
+            needed = held
+        try:
+            connector = aiohttp.UnixConnector(path=sock)
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+                url = "http://sprite/v1/tasks/bot"
+                if needed:
+                    async with session.put(url, json={"expire": "5m"}) as resp:
+                        await resp.read()
+                    if not held:
+                        log.info("sprite_hold: acquired (events pending)")
+                    held = True
+                elif held:
+                    async with session.delete(url) as resp:
+                        await resp.read()
+                    held = False
+                    log.info("sprite_hold: released (no events)")
+        except Exception as e:
+            log.warning(f"sprite_hold: {e}")
+        await asyncio.sleep(10)
+
+
 async def main():
     db.init_db()
     db.ensure_owner_subscription(config.OWNER_ID)
-    health_runner = await start_health_server()
+    webhook_url = os.getenv("WEBHOOK_URL", "").strip()
+    webhook_path = os.getenv("WEBHOOK_PATH", "/webhook").strip()
+    if webhook_path and not webhook_path.startswith("/"):
+        webhook_path = "/" + webhook_path
+    if not webhook_url:
+        webhook_path = ""
+    health_runner = await start_health_server(webhook_path)
     asyncio.create_task(timer_loop())
+    asyncio.create_task(sprite_hold_loop())
 
     # Ограничение времени работы для GitHub Actions: корректно останавливаем polling.
     run_seconds = int(os.getenv("BOT_RUN_SECONDS", "0") or 0)
@@ -2974,7 +3018,16 @@ async def main():
 
     log.info("Бот запущен")
     try:
-        await dp.start_polling(bot)
+        if webhook_url:
+            try:
+                await bot.set_webhook(webhook_url, drop_pending_updates=False)
+                log.info(f"Webhook set: {webhook_url}")
+            except Exception as e:
+                log.exception(f"set_webhook failed: {e}")
+            log.info("Webhook mode: waiting for updates")
+            await asyncio.Event().wait()
+        else:
+            await dp.start_polling(bot)
     finally:
         await health_runner.cleanup()
 
