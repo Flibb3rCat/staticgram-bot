@@ -2931,12 +2931,37 @@ async def start_health_server(webhook_path: str = ""):
     app.router.add_get("/health", health_handler)
     if webhook_path:
         from aiogram.webhook.aiohttp_server import SimpleRequestHandler
-        SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path=webhook_path)
+
+        @web.middleware
+        async def webhook_probe(request, handler):
+            if request.method == "POST" and request.path == webhook_path:
+                body = await request.read()
+                uid = None
+                try:
+                    import json as _json
+                    uid = _json.loads(body).get("update_id")
+                except Exception:
+                    pass
+                log.info(f"webhook in: {len(body)}b update_id={uid}")
+                try:
+                    resp = await handler(request)
+                    log.info(f"webhook processed: status={resp.status} update_id={uid}")
+                    return resp
+                except Exception:
+                    log.exception(f"webhook failed update_id={uid}")
+                    raise
+            return await handler(request)
+
+        app.middlewares.append(webhook_probe)
+        SimpleRequestHandler(
+            dispatcher=dp, bot=bot, handle_in_background=False
+        ).register(app, path=webhook_path)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    log.info(f"Health server started on port {port}")
+    import aiogram as _aiogram
+    log.info(f"Health server started on port {port} aiogram={_aiogram.__version__}")
     return runner
 
 
