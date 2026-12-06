@@ -51,6 +51,25 @@ bot = Bot(token=TOKEN, session=session)
 dp = Dispatcher(storage=MemoryStorage())
 
 
+@session.middleware()
+async def _log_api(make_request, _bot, method):
+    """Log the outgoing calls that change what the user sees (no secrets)."""
+    try:
+        name = type(method).__name__
+        if name in {"SendMessage", "EditMessageText", "AnswerCallbackQuery"}:
+            text = getattr(method, "text", None) or ""
+            log.info(
+                "api %s chat=%s msg=%s text=%r",
+                name,
+                getattr(method, "chat_id", None),
+                getattr(method, "message_id", None),
+                str(text)[:70],
+            )
+    except Exception:
+        pass
+    return await make_request(_bot, method)
+
+
 class EventForm(StatesGroup):
     choosing_type = State()
     choosing_time = State()
@@ -2924,38 +2943,85 @@ async def health_handler(request: web.Request):
     return web.Response(text="OK")
 
 
+@dp.callback_query.outer_middleware()
+async def _log_callback(handler, event, data):
+    try:
+        chat_id = event.message.chat.id if event.message else None
+        log.info(f"callback in: data={event.data!r} user={event.from_user.id} chat={chat_id}")
+    except Exception:
+        pass
+    return await handler(event, data)
+
+
 async def start_health_server(webhook_path: str = ""):
     port = int(os.getenv("PORT", "8080"))
     app = web.Application()
     app.router.add_get("/", health_handler)
     app.router.add_get("/health", health_handler)
     if webhook_path:
-        from aiogram.webhook.aiohttp_server import SimpleRequestHandler
+        import json as _json
+        from collections import OrderedDict
 
-        @web.middleware
-        async def webhook_probe(request, handler):
-            if request.method == "POST" and request.path == webhook_path:
-                body = await request.read()
-                uid = None
+        pending_updates = set()
+        done_updates: "OrderedDict[int, bool]" = OrderedDict()
+        order_lock = asyncio.Lock()
+
+        async def webhook_handler(request: web.Request):
+            """Ack instantly (StaticGram retries slow webhooks), process in order."""
+            if request.method != "POST":
+                return web.json_response({})
+            body = await request.read()
+            try:
+                data = _json.loads(body)
+            except Exception:
+                log.warning("webhook: bad json body")
+                return web.json_response({})
+            uid = data.get("update_id")
+            if isinstance(uid, int) and (uid in pending_updates or uid in done_updates):
+                log.info(f"webhook duplicate ignored: update_id={uid}")
+                return web.json_response({})
+            if isinstance(uid, int):
+                pending_updates.add(uid)
+            kind = next(iter(set(data) - {"update_id"}), "?")
+            cbdata = (data.get("callback_query") or {}).get("data")
+            details = ""
+            if kind == "message":
+                m = data.get("message") or {}
+                ch = m.get("chat") or {}
+                frm = m.get("from") or {}
+                details = (
+                    f" chat_type={ch.get('type')} chat_id={ch.get('id')}"
+                    f" from={frm.get('id')} text={str(m.get('text'))[:90]!r}"
+                )
+            elif kind == "callback_query":
+                m = (data.get("callback_query") or {}).get("message") or {}
+                details = f" msg_id={m.get('message_id')} msg_text={str(m.get('text'))[:60]!r}"
+            log.info(f"webhook in: update_id={uid} kind={kind} data={cbdata!r}{details}")
+            WEBHOOK_INFLIGHT["n"] += 1
+            asyncio.create_task(sprite_task_put())
+
+            async def _process():
+                ok = False
                 try:
-                    import json as _json
-                    uid = _json.loads(body).get("update_id")
-                except Exception:
-                    pass
-                log.info(f"webhook in: {len(body)}b update_id={uid}")
-                try:
-                    resp = await handler(request)
-                    log.info(f"webhook processed: status={resp.status} update_id={uid}")
-                    return resp
+                    async with order_lock:
+                        await dp.feed_raw_update(bot=bot, update=data)
+                    ok = True
+                    log.info(f"webhook processed: update_id={uid}")
                 except Exception:
                     log.exception(f"webhook failed update_id={uid}")
-                    raise
-            return await handler(request)
+                finally:
+                    if isinstance(uid, int):
+                        pending_updates.discard(uid)
+                        if ok:
+                            done_updates[uid] = True
+                            while len(done_updates) > 2000:
+                                done_updates.popitem(last=False)
+                    WEBHOOK_INFLIGHT["n"] -= 1
 
-        app.middlewares.append(webhook_probe)
-        SimpleRequestHandler(
-            dispatcher=dp, bot=bot, handle_in_background=False
-        ).register(app, path=webhook_path)
+            asyncio.create_task(_process())
+            return web.json_response({})
+
+        app.router.add_post(webhook_path, webhook_handler)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
@@ -2984,39 +3050,71 @@ async def handle_error(event: ErrorEvent):
     return True
 
 
-async def sprite_hold_loop():
-    """Keep the Sprite awake only while events need the timer loop."""
+WEBHOOK_INFLIGHT = {"n": 0}
+
+
+async def sprite_task_put():
+    """Refresh the Sprite keep-alive task (Tasks API over the local unix socket)."""
     sock = "/.sprite/api.sock"
-    log.info("sprite_hold: active")
     if not os.path.exists(sock):
         return
     import aiohttp
+    try:
+        connector = aiohttp.UnixConnector(path=sock)
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async with session.put("http://sprite/v1/tasks/bot", json={"expire": "5m"}) as resp:
+                await resp.read()
+    except Exception as e:
+        log.warning(f"sprite_hold put: {e}")
+
+
+async def sprite_task_delete():
+    sock = "/.sprite/api.sock"
+    if not os.path.exists(sock):
+        return
+    import aiohttp
+    try:
+        connector = aiohttp.UnixConnector(path=sock)
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async with session.delete("http://sprite/v1/tasks/bot") as resp:
+                await resp.read()
+    except Exception as e:
+        log.warning(f"sprite_hold delete: {e}")
+
+
+async def sprite_hold_loop():
+    """Keep the Sprite awake while events need the timer loop or updates are being handled."""
+    if not os.path.exists("/.sprite/api.sock"):
+        return
+    log.info("sprite_hold: active")
     held = False
     while True:
         try:
-            needed = db.has_live_events()
+            needed = WEBHOOK_INFLIGHT["n"] > 0 or db.has_live_events()
         except Exception as e:
             log.warning(f"sprite_hold db: {e}")
             needed = held
         try:
-            connector = aiohttp.UnixConnector(path=sock)
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-                url = "http://sprite/v1/tasks/bot"
-                if needed:
-                    async with session.put(url, json={"expire": "5m"}) as resp:
-                        await resp.read()
-                    if not held:
-                        log.info("sprite_hold: acquired (events pending)")
-                    held = True
-                elif held:
-                    async with session.delete(url) as resp:
-                        await resp.read()
-                    held = False
-                    log.info("sprite_hold: released (no events)")
+            if needed:
+                await sprite_task_put()
+                if not held:
+                    log.info("sprite_hold: acquired (events or updates pending)")
+                held = True
+            elif held:
+                await sprite_task_delete()
+                held = False
+                log.info("sprite_hold: released (idle)")
         except Exception as e:
             log.warning(f"sprite_hold: {e}")
         await asyncio.sleep(10)
+
+
+@dp.callback_query()
+async def _unmatched_callback(cb: types.CallbackQuery):
+    log.warning(f"callback unmatched: data={cb.data!r} user={cb.from_user.id}")
+    await safe_answer(cb, "Кнопка устарела — откройте меню заново", show_alert=True)
 
 
 async def main():
@@ -3044,11 +3142,20 @@ async def main():
     log.info("Бот запущен")
     try:
         if webhook_url:
+            current = ""
             try:
-                await bot.set_webhook(webhook_url, drop_pending_updates=False)
-                log.info(f"Webhook set: {webhook_url}")
+                info = await bot.get_webhook_info()
+                current = info.url or ""
             except Exception as e:
-                log.exception(f"set_webhook failed: {e}")
+                log.warning(f"get_webhook_info failed: {e}")
+            if current == webhook_url:
+                log.info("Webhook already set (secret path hidden)")
+            else:
+                try:
+                    await bot.set_webhook(webhook_url, drop_pending_updates=False)
+                    log.info("Webhook set (secret path hidden)")
+                except Exception as e:
+                    log.exception(f"set_webhook failed: {e}")
             log.info("Webhook mode: waiting for updates")
             await asyncio.Event().wait()
         else:
