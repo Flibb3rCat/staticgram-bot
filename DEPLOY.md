@@ -24,7 +24,7 @@ Workflow `.github/workflows/bot.yml` в публичном репозитори�
 - Без карты Fly останавливает машину через 5 минут. После привязки карты запуск: `fly machine start 80ee54df514448 --app besteventbot`.
 - **Перед запуском Fly обязательно остановить локального бота** (`Stop-ScheduledTask -TaskName StaticGramBot` + завершить `python.exe` с `bot.py`), иначе два поллера дадут `409 Conflict`.
 
-Ниже сохранена историческая схема на GitHub Actions (сейчас выключена).
+Ниже — подробности работы GitHub-хостинга и история изменений.
 
 ## Текущее состояние
 
