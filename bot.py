@@ -3159,6 +3159,13 @@ async def main():
             log.info("Webhook mode: waiting for updates")
             await asyncio.Event().wait()
         else:
+            # Polling host always wins: remove any webhook left by another host,
+            # otherwise getUpdates fails with 409 Conflict.
+            try:
+                await bot.delete_webhook(drop_pending_updates=False)
+                log.info("Webhook removed before polling")
+            except Exception as e:
+                log.warning(f"delete_webhook before polling failed: {e}")
             await dp.start_polling(bot)
     finally:
         await health_runner.cleanup()

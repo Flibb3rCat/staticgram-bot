@@ -2,18 +2,19 @@
 
 Бот работает через long polling, поэтому публичный адрес или вебхук не нужен — только постоянно запущенный процесс с доступом в интернет. База данных всегда в Supabase PostgreSQL (`DATABASE_URL`).
 
-## Текущий хостинг: локальный ПК (активно)
+## Текущий хостинг: GitHub Actions (активно)
 
-Fly.io без карты **не держит бота дольше 5 минут**: 5 декабря 2026 машина `80ee54df514448` приложения `besteventbot` (новый аккаунт `nofeks.org@gmail.com`) остановилась с сообщением `Trial machine stopping. To run for longer than 5m0s, add a credit card`. Поэтому основной хостинг — этот ПК; Fly-приложение оставлено остановленным как запасной вариант (включится только после привязки карты).
+Workflow `.github/workflows/bot.yml` в публичном репозитории `Flibb3rCat/staticgram-bot` запускает `python bot.py` окнами по ~4.5 минуты (`BOT_RUN_SECONDS=270`), затем сам ставит следующий запуск. Дополнительно Supabase Cron `staticgram-bot-dispatch` запускает workflow, если активных раннов нет. Публичный адрес и вебхук не нужны — бот работает через long polling.
 
-- Запуск: `run_bot.ps1` в корне проекта. Скрипт держит ровно один процесс и перезапускает его при падении или зависании (watchdog по health).
-- Автозапуск: планировщик Windows, задача `StaticGramBot` (триггер «при входе пользователя»). Проверка: `Get-ScheduledTask -TaskName StaticGramBot`.
-- Вручную: `Start-ScheduledTask -TaskName StaticGramBot` / `Stop-ScheduledTask -TaskName StaticGramBot` (и завершить `python.exe` с `bot.py`).
-- Логи: `logs\bot_*.out.log`, `logs\bot_*.err.log`, `logs\loop.log`. Health-check: `http://127.0.0.1:8080/health` → `200 OK`.
-- Питание: при работе от сети отключены сон и гибернация (`powercfg /change standby-timeout-ac 0`, `hibernate-timeout-ac 0`), поэтому бот работает круглосуточно, пока ПК включён.
+- Workflow **включён**, последние запуски зелёные, long polling подтверждён (второй `getUpdates` получает `409 Conflict`).
+- Вебхук StaticGram **удалён** (`getWebhookInfo.url` пуст) — иначе long polling получает `409 Conflict`.
+- Локальная задача `StaticGramBot` — `Disabled`, процессов `bot.py` на ПК нет.
+- Fly-машина остановлена, Sprite не получает трафик. Включать их только после остановки GitHub-бота: одновременно должен работать ровно один поллер.
+- Секреты: `BOT_TOKEN` и `DATABASE_URL` в GitHub Secrets.
+- Проверка: `gh run list -R Flibb3rCat/staticgram-bot`; если запусков нет — `gh workflow run bot.yml --ref main -R Flibb3rCat/staticgram-bot`.
 - База данных не меняется: всё в Supabase (`DATABASE_URL`), поэтому подписки, ивенты и статистика сохраняются при любой смене хостинга.
-- Ограничение: при выключенном ПК бот не работает — нужен внешний хостинг.
-- GitHub Actions **отключён** (`disabled_manually`), Fly-машина остановлена — второй копии нет, `TelegramConflictError` не возникает.
+
+Ниже сохранены запасные варианты (локальный ПК и Fly.io/Sprite) и исторические детали.
 
 ### Fly.io (запасной, сейчас остановлен)
 
