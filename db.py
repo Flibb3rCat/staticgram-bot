@@ -469,13 +469,16 @@ def fsm_get(key: str):
     conn = _connect()
     try:
         c = conn.cursor()
-        _exec(c, "SELECT state, data FROM bot_fsm WHERE key=?", (key,))
+        _exec(c, "SELECT state, data, updated_at FROM bot_fsm WHERE key=?", (key,))
         row = c.fetchone()
     finally:
         conn.close()
     if not row:
         return None, {}
-    state, raw = row
+    state, raw, updated_at = row
+    # Брошенный черновик не должен перехватывать сообщения через сутки.
+    if updated_at and time.time() - float(updated_at) > 6 * 3600:
+        return None, {}
     try:
         data = json.loads(raw) if raw else {}
     except Exception:
