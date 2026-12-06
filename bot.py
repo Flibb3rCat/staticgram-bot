@@ -11,6 +11,7 @@ import shutil
 import socket
 import platform
 import datetime
+from collections import OrderedDict
 
 try:
     from dotenv import load_dotenv
@@ -25,8 +26,8 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.base import BaseStorage, StorageKey
 from aiogram.exceptions import TelegramRetryAfter
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     ErrorEvent, FSInputFile, InlineKeyboardMarkup, LabeledPrice, PreCheckoutQuery,
     ReactionTypeEmoji,
@@ -48,7 +49,110 @@ API_BASE = os.getenv("STATICGRAM_API_BASE", "https://api.staticgram.top").strip(
 
 session = AiohttpSession(api=TelegramAPIServer.from_base(API_BASE))
 bot = Bot(token=TOKEN, session=session)
-dp = Dispatcher(storage=MemoryStorage())
+
+
+def _fsm_key(key: StorageKey) -> str:
+    return "|".join(
+        "" if value is None else str(value)
+        for value in (
+            key.bot_id, key.chat_id, key.user_id, key.thread_id,
+            key.business_connection_id, key.destiny,
+        )
+    )
+
+
+class DbFSMStorage(BaseStorage):
+    """FSM-состояние в общей БД: многошаговые формы не теряются при рестарте.
+
+    Хостинг на GitHub Actions перезапускает процесс каждые ~5 минут. С
+    MemoryStorage состояние диалога («введи исключения», «введи текст»)
+    исчезало, и следующие сообщения пользователя молча игнорировались.
+
+    Чтения кешируются в памяти: middleware загружает состояние на каждое
+    сообщение, а в группах сообщений много. В БД пишем только изменения.
+    """
+
+    def __init__(self) -> None:
+        self._cache: "OrderedDict[str, tuple]" = OrderedDict()
+        self._max = 5000
+
+    def _cached(self, key: str):
+        item = self._cache.get(key)
+        if item is not None:
+            self._cache.move_to_end(key)
+        return item
+
+    def _remember(self, key: str, state, data) -> None:
+        self._cache[key] = (state, data)
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._max:
+            self._cache.popitem(last=False)
+
+    async def set_state(self, key: StorageKey, state=None) -> None:
+        fsm_key = _fsm_key(key)
+        raw = state.state if isinstance(state, State) else state
+        cached = self._cached(fsm_key)
+        data = cached[1] if cached is not None else {}
+        if raw is None and not data:
+            try:
+                db.fsm_delete(fsm_key)
+            except Exception as e:
+                log.warning(f"fsm delete failed: {e}")
+        else:
+            try:
+                db.fsm_set_state(fsm_key, raw)
+            except Exception as e:
+                log.warning(f"fsm set_state failed: {e}")
+        self._remember(fsm_key, raw, data)
+
+    async def get_state(self, key: StorageKey):
+        fsm_key = _fsm_key(key)
+        cached = self._cached(fsm_key)
+        if cached is not None:
+            return cached[0]
+        try:
+            state, data = db.fsm_get(fsm_key)
+        except Exception as e:
+            log.warning(f"fsm get failed: {e}")
+            state, data = None, {}
+        self._remember(fsm_key, state, data)
+        return state
+
+    async def set_data(self, key: StorageKey, data) -> None:
+        fsm_key = _fsm_key(key)
+        data = dict(data)
+        cached = self._cached(fsm_key)
+        state = cached[0] if cached is not None else None
+        if state is None and not data:
+            try:
+                db.fsm_delete(fsm_key)
+            except Exception as e:
+                log.warning(f"fsm delete failed: {e}")
+        else:
+            try:
+                db.fsm_set_data(fsm_key, data)
+            except Exception as e:
+                log.warning(f"fsm set_data failed: {e}")
+        self._remember(fsm_key, state, data)
+
+    async def get_data(self, key: StorageKey):
+        fsm_key = _fsm_key(key)
+        cached = self._cached(fsm_key)
+        if cached is not None:
+            return dict(cached[1])
+        try:
+            state, data = db.fsm_get(fsm_key)
+        except Exception as e:
+            log.warning(f"fsm get failed: {e}")
+            state, data = None, {}
+        self._remember(fsm_key, state, data)
+        return dict(data)
+
+    async def close(self) -> None:
+        self._cache.clear()
+
+
+dp = Dispatcher(storage=DbFSMStorage())
 
 
 @session.middleware()
@@ -431,6 +535,24 @@ async def show_creation_error(source, text: str, answered: bool = False):
             await source.message.answer(text, reply_markup=markup, parse_mode="HTML")
         return
     await source.answer(text, reply_markup=main_menu_keyboard(), parse_mode="HTML")
+
+
+async def ensure_creation_access(message: types.Message, state: FSMContext) -> bool:
+    """Проверяет подписку и всегда отвечает, а не молчит при отказе."""
+    try:
+        allowed = is_admin(message.from_user.id) or has_active_sub(message.from_user.id)
+    except Exception as e:
+        log.exception(f"access check failed: {e}")
+        await message.answer("Не удалось проверить подписку. Попробуй ещё раз.")
+        return False
+    if allowed:
+        return True
+    await state.clear()
+    await message.answer(
+        "Нет активной подписки. Открой /start → «Подписка», чтобы создать ивент.",
+        reply_markup=main_menu_keyboard(),
+    )
+    return False
 
 
 def can_manage_event(user_id: int, event: dict) -> bool:
@@ -2082,7 +2204,7 @@ async def event_type_gift_cb(cb: types.CallbackQuery, state: FSMContext):
 
 @dp.message(EventForm.entering_chance, F.text)
 async def process_chance(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id) and not has_active_sub(message.from_user.id):
+    if not await ensure_creation_access(message, state):
         return
     raw = message.text.strip().replace(",", ".")
     try:
@@ -2108,7 +2230,7 @@ async def process_chance(message: types.Message, state: FSMContext):
 
 @dp.message(EventForm.entering_gift_text, F.text)
 async def process_gift_text(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id) and not has_active_sub(message.from_user.id):
+    if not await ensure_creation_access(message, state):
         return
     await state.update_data(event_text=message.text.strip())
     gift_data = await state.get_data()
@@ -2124,10 +2246,11 @@ async def process_gift_text(message: types.Message, state: FSMContext):
 
 @dp.message(EventForm.entering_exceptions, F.text)
 async def process_exceptions(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id) and not has_active_sub(message.from_user.id):
+    if not await ensure_creation_access(message, state):
         return
     data = await state.get_data()
     allowed = parse_allowed_users(message.text)
+    log.info(f"exceptions input: user={message.from_user.id} count={len(allowed)}")
     await state.update_data(allowed_users=allowed)
     await state.set_state(EventForm.choosing_publish)
     text, markup = publish_choice_view(data)
@@ -2218,7 +2341,7 @@ async def gift_delay_cb(cb: types.CallbackQuery, state: FSMContext):
 
 @dp.message(EventForm.entering_delay, F.text)
 async def process_delay(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id) and not has_active_sub(message.from_user.id):
+    if not await ensure_creation_access(message, state):
         return
     raw = message.text.strip()
     if not raw.isdigit() or int(raw) <= 0:
@@ -2320,7 +2443,7 @@ async def choose_time(cb: types.CallbackQuery, state: FSMContext):
 
 @dp.message(EventForm.entering_custom_time, F.text)
 async def custom_time(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id) and not has_active_sub(message.from_user.id):
+    if not await ensure_creation_access(message, state):
         return
     txt = message.text.strip()
     if not txt.isdigit() or int(txt) < 5:
@@ -2382,7 +2505,7 @@ async def group_chosen(cb: types.CallbackQuery, state: FSMContext):
 
 @dp.message(EventForm.entering_text, F.text)
 async def finalize_event(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id) and not has_active_sub(message.from_user.id):
+    if not await ensure_creation_access(message, state):
         return
     data = await state.get_data()
     await state.update_data(event_text=message.text.strip())
@@ -2671,6 +2794,18 @@ async def react_to_activity(message: types.Message):
         )
 
 
+@dp.message(F.chat.type == "private", F.text)
+async def private_text_without_state(message: types.Message, state: FSMContext):
+    """Не оставляем текст без ответа, если шаг диалога потерялся."""
+    if (message.text or "").startswith("/"):
+        return
+    log.info("private text without active state: form input ignored")
+    await message.answer(
+        "Не понял сообщение. Открой меню и начни заново — /start",
+        reply_markup=main_menu_keyboard(),
+    )
+
+
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def on_group_message(message: types.Message):
     if message.from_user is None or message.from_user.is_bot:
@@ -2948,6 +3083,20 @@ async def _log_callback(handler, event, data):
     try:
         chat_id = event.message.chat.id if event.message else None
         log.info(f"callback in: data={event.data!r} user={event.from_user.id} chat={chat_id}")
+    except Exception:
+        pass
+    return await handler(event, data)
+
+
+@dp.message.outer_middleware()
+async def _log_message(handler, event, data):
+    """Фиксируем тип и состояние входящего сообщения (без текста)."""
+    try:
+        text = event.text or event.caption or ""
+        log.info(
+            f"message in: chat={event.chat.id} type={event.content_type} "
+            f"len={len(text)} state={data.get('raw_state')}"
+        )
     except Exception:
         pass
     return await handler(event, data)

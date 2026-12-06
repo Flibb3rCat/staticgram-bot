@@ -277,6 +277,14 @@ def init_db():
             value TEXT
         )
     """)
+    run(f"""
+        CREATE TABLE IF NOT EXISTS bot_fsm (
+            key        TEXT PRIMARY KEY,
+            state      TEXT,
+            data       TEXT DEFAULT '{{}}',
+            updated_at {TIME_TYPE}
+        )
+    """)
     run("""
         CREATE TABLE IF NOT EXISTS subscription_notifications (
             user_id BIGINT PRIMARY KEY,
@@ -454,6 +462,68 @@ def set_setting(key, value):
     _exec(c, "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
     conn.commit()
     conn.close()
+
+
+def fsm_get(key: str):
+    """Состояние и данные диалога aiogram из БД (переживают перезапуск хоста)."""
+    conn = _connect()
+    try:
+        c = conn.cursor()
+        _exec(c, "SELECT state, data FROM bot_fsm WHERE key=?", (key,))
+        row = c.fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None, {}
+    state, raw = row
+    try:
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        data = {}
+    return state, (data if isinstance(data, dict) else {})
+
+
+def fsm_set_state(key: str, state):
+    conn = _connect()
+    try:
+        c = conn.cursor()
+        _exec(c, """
+            INSERT INTO bot_fsm (key, state, data, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                state=excluded.state,
+                updated_at=excluded.updated_at
+        """, (key, state, "{}", time.time()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def fsm_set_data(key: str, data):
+    raw = json.dumps(data or {}, ensure_ascii=False)
+    conn = _connect()
+    try:
+        c = conn.cursor()
+        _exec(c, """
+            INSERT INTO bot_fsm (key, state, data, updated_at)
+            VALUES (?, NULL, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                data=excluded.data,
+                updated_at=excluded.updated_at
+        """, (key, raw, time.time()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def fsm_delete(key: str):
+    conn = _connect()
+    try:
+        c = conn.cursor()
+        _exec(c, "DELETE FROM bot_fsm WHERE key=?", (key,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 EVENT_COLUMNS = "id, chat_id, active, hold_seconds, event_text, leader_id, leader_name, deadline, notified, event_type, chance, creator_id, publish_at, leader_since, allowed_users"
